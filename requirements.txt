@@ -1,0 +1,4 @@
+requests==2.34.2
+Pillow==12.3.0
+pystray==0.19.5
+customtkinter==6.0.0
