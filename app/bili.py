@@ -349,14 +349,9 @@ class BiliClient:
             return self._resolve_by_uid(num)
         if kind == "room":
             return self._resolve_by_room(num)
-        # auto：先尝试批量精确匹配；批量风控时用降级单查复核 UID 是否存在
-        try:
-            res = self._fetch_chunk([num])
-            if num in res and res[num].get("uid") == num:
-                return res[num]
-        except BiliApiError:
-            pass
-        # 批量不可用时的确定性兜底：纯数字优先按直播间号解析，未匹配到直播间再按 UID 解析
+        # auto：纯数字优先按直播间号解析（room_init 会把短号/长号归一到主播的标准房间），
+        # 查无此房间时再按 UID 解析。不能先拿数字去当 UID 批量查——房间号经常与陌生人的 UID 数值相同，
+        # 若先匹配 UID 会把粘贴房间号的用户错误导到另一个主播直播间。
         try:
             return self._resolve_by_room(num)
         except BiliApiError:

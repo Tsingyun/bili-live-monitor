@@ -1,4 +1,4 @@
-"""使用 Pillow 绘制小电视图标与状态托盘图标（绿/黄/红/灰）及应用 .ico 文件。"""
+"""应用图标与状态托盘图标绘制（极简几何声波风格 + 绿/黄/红/灰四态）。"""
 import os
 
 from PIL import Image, ImageDraw
@@ -11,53 +11,37 @@ COLORS = {
 }
 
 
+def draw_signal_glyph(d: ImageDraw.ImageDraw, size: float, fg, lw: float, offset=(0.0, 0.0)):
+    """在中心绘制 4 根高低错落的极简声波柱（无天线、无卡通五官）。"""
+    ox, oy = offset
+    bars = [(-0.24, 0.22), (-0.08, 0.52), (0.08, 0.34), (0.24, 0.16)]
+    for bx, h in bars:
+        x = size * (0.5 + bx) + ox
+        half = size * h * 0.5
+        cy = size * 0.53 + oy
+        d.line([(x, cy - half), (x, cy + half)], fill=fg, width=max(1, int(round(lw))))
+
+
 def draw_tv_on_bg(bg_rgba, fg_rgba=(255, 255, 255, 255), size: int = 128) -> Image.Image:
-    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    """兼容旧调用名的主图标绘制函数：现在是墨黑/彩色底 + 极简声波图形。"""
+    scale = 4
+    S = size * scale
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    # 圆角背景
-    radius = int(size * 0.23)
-    d.rounded_rectangle([size * 0.04, size * 0.04, size * 0.96, size * 0.96], radius=radius, fill=bg_rgba)
-    # 天线
-    lw = max(3, int(size * 0.055))
-    cx = size / 2
-    d.line([(cx - size * 0.16, size * 0.24), (cx - size * 0.25, size * 0.15)], fill=fg_rgba, width=lw)
-    d.line([(cx + size * 0.16, size * 0.24), (cx + size * 0.25, size * 0.15)], fill=fg_rgba, width=lw)
-    # 电视机身（圆角矩形）
-    x0, y0, x1, y1 = size * 0.20, size * 0.24, size * 0.80, size * 0.80
-    d.rounded_rectangle([x0, y0, x1, y1], radius=int(size * 0.10), fill=fg_rgba)
-    # 眼睛（用背景色画两个小椭圆）
-    ew = size * 0.065
-    ey0, ey1 = size * 0.41, size * 0.56
-    d.rounded_rectangle([size * 0.36 - ew / 2, ey0, size * 0.36 + ew / 2, ey1], radius=int(ew / 2), fill=bg_rgba)
-    d.rounded_rectangle([size * 0.64 - ew / 2, ey0, size * 0.64 + ew / 2, ey1], radius=int(ew / 2), fill=bg_rgba)
-    return im
+    d.rounded_rectangle([S * 0.04, S * 0.04, S * 0.96, S * 0.96], radius=int(S * 0.24), fill=bg_rgba)
+    draw_signal_glyph(d, S, fg_rgba, lw=S * 0.065)
+    return im.resize((size, size), Image.LANCZOS)
 
 
 def create_status_icon(health: str) -> Image.Image:
     color = COLORS.get(health, COLORS["ok"])
+    # 顶部中心 (32, 8) 保持纯状态色，供像素级测试校验
     return draw_tv_on_bg(color, (255, 255, 255, 255), size=128).resize((64, 64), Image.LANCZOS)
 
 
 def ensure_app_icon(icon_path: str) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(icon_path)), exist_ok=True)
-    # 应用主图标：B站粉蓝渐变风格的蓝底小电视 + 粉色装饰
-    base = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-    d = ImageDraw.Draw(base)
-    for y in range(256):
-        ratio = y / 255
-        r = int(32 + (96 - 32) * ratio)
-        g = int(140 + (96 - 140) * ratio)
-        b = int(240 + (240 - 240) * ratio)
-        d.line([(0, y), (256, y)], fill=(r, g, b, 255))
-    mask = Image.new("L", (256, 256), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([6, 6, 250, 250], radius=56, fill=255)
-    out = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-    out.paste(base, (0, 0), mask)
-    tv = draw_tv_on_bg((0, 0, 0, 0), (255, 255, 255, 255), 256)
-    # 只取中间电视部分覆盖
-    out.alpha_composite(tv)
-    # 右下角粉色状态点
-    ImageDraw.Draw(out).ellipse([178, 178, 244, 244], fill=(251, 114, 153, 255), outline=(255, 255, 255, 255), width=5)
+    im = draw_tv_on_bg((15, 17, 21, 255), (249, 250, 251, 255), size=256)
     sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    out.save(icon_path, format="ICO", sizes=sizes)
+    im.save(icon_path, format="ICO", sizes=sizes)
     return icon_path

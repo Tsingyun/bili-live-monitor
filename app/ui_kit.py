@@ -1,0 +1,1309 @@
+"""纯 Tkinter 现代桌面 UI 组件库（无 ttk 原生灰色外观）。
+
+组件全部基于 tk.Frame / tk.Canvas 自绘：
+- Button / IconButton：圆角实色、描边与幽灵按钮
+- Entry：圆角 1px 描边输入框（聚焦高亮、占位文字）
+- Switch / Segmented / MenuSelect：统一视觉的开关、分段器与下拉弹层
+- SmoothScroll：5px 细悬浮圆角滚动条 + 惯性平滑滚轮
+- DataTable：固定表头 + 精确像素列宽 + 分页 + 悬停/选中行
+"""
+from __future__ import annotations
+
+import math
+import queue
+import tkinter as tk
+import tkinter.font as tkfont
+
+from PIL import ImageTk
+from .ui_icons import icon_image
+
+SCALE = 1.0
+FONTS = None
+PALETTE: dict = {}
+
+_FONT_CACHE: dict = {}
+_IMG_CACHE: dict = {}
+
+
+def set_context(scale: float, fonts, palette: dict):
+    global SCALE, FONTS, PALETTE
+    SCALE = float(scale)
+    FONTS = fonts
+    PALETTE = palette
+    _FONT_CACHE.clear()
+
+
+def S(v: float) -> int:
+    return int(round(float(v) * SCALE))
+
+
+def C(key: str) -> str:
+    return PALETTE.get(key, "#000000")
+
+
+def F(size: float, weight: str = "regular", mono: bool = False):
+    key = (size, weight, mono)
+    if key not in _FONT_CACHE:
+        _FONT_CACHE[key] = tkfont.Font(font=FONTS.f(size, weight, mono))
+    return _FONT_CACHE[key]
+
+
+def font_tuple(size: float, weight: str = "regular", mono: bool = False):
+    return FONTS.f(size, weight, mono)
+
+
+def measure(text: str, font_spec) -> int:
+    f = font_spec if isinstance(font_spec, tkfont.Font) else F(*font_spec) if isinstance(font_spec, tuple) and len(font_spec) == 3 and isinstance(font_spec[0], (int, float)) else None
+    if f is None:
+        f = tkfont.Font(font=font_spec)
+    return f.measure(str(text or ""))
+
+
+def fit_text(text: str, font_spec, max_px: int) -> str:
+    text = str(text or "")
+    f = font_spec if isinstance(font_spec, tkfont.Font) else F(*font_spec)
+    if max_px <= 12:
+        return ""
+    if f.measure(text) <= max_px:
+        return text
+    ell = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if f.measure(text[:mid] + ell) <= max_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ell
+
+
+def parent_bg(widget) -> str:
+    try:
+        return str(widget.cget("bg"))
+    except Exception:
+        return C("surface")
+
+
+def rr_points(x1, y1, x2, y2, r):
+    r = max(0.0, min(float(r), abs(x2 - x1) / 2.0, abs(y2 - y1) / 2.0))
+    if r < 0.5:
+        return [x1, y1, x2, y1, x2, y2, x1, y2]
+    pts = []
+    corners = [
+        (x2 - r, y1 + r, -90, 0),
+        (x2 - r, y2 - r, 0, 90),
+        (x1 + r, y2 - r, 90, 180),
+        (x1 + r, y1 + r, 180, 270),
+    ]
+    for cx, cy, a0, a1 in corners:
+        for i in range(5):
+            a = math.radians(a0 + (a1 - a0) * i / 4.0)
+            pts.extend([cx + r * math.cos(a), cy + r * math.sin(a)])
+    return pts
+
+
+def draw_rr(c: tk.Canvas, item_id, x1, y1, x2, y2, r, **kw):
+    pts = rr_points(x1, y1, x2, y2, r)
+    if item_id is None:
+        return c.create_polygon(*pts, **kw)
+    c.coords(item_id, *pts)
+    c.itemconfigure(item_id, **kw)
+    return item_id
+
+
+class Tooltip:
+    def __init__(self, widget, text: str, delay: int = 420):
+        self.w = widget
+        self.text = text
+        self.delay = delay
+        self._job = None
+        self.tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def set_text(self, text: str):
+        self.text = text
+
+    def _schedule(self, _e=None):
+        self._cancel()
+        if self.text:
+            self._job = self.w.after(self.delay, self._show)
+
+    def _cancel(self):
+        if self._job is not None:
+            try:
+                self.w.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+
+    def _show(self):
+        self._job = None
+        if self.tip is not None or not self.text:
+            return
+        try:
+            if not self.w.winfo_ismapped():
+                return
+            tip = tk.Toplevel(self.w)
+            self.tip = tip
+            tip.overrideredirect(True)
+            tip.attributes("-topmost", True)
+            outer = tk.Frame(tip, bg="#2A2B2E", bd=0)
+            outer.pack(fill="both", expand=True, padx=1, pady=1)
+            tk.Label(outer, text=self.text, font=F(11.5), bg="#1F2024", fg="#F5F5F7",
+                     padx=S(10), pady=S(6), justify="left", wraplength=S(420)).pack()
+            tip.update_idletasks()
+            x = self.w.winfo_rootx() + S(8)
+            y = self.w.winfo_rooty() + self.w.winfo_height() + S(8)
+            # 防止超出当前屏幕右下边缘
+            sw, sh = self.w.winfo_screenwidth(), self.w.winfo_screenheight()
+            if x + tip.winfo_reqwidth() > sw - 12:
+                x = max(8, sw - tip.winfo_reqwidth() - 16)
+            if y + tip.winfo_reqheight() > sh - 40:
+                y = self.w.winfo_rooty() - tip.winfo_reqheight() - S(8)
+            tip.geometry(f"+{int(x)}+{int(y)}")
+        except Exception:
+            self.tip = None
+
+    def _hide(self, _e=None):
+        self._cancel()
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+
+class Button(tk.Canvas):
+    def __init__(self, master, text="", command=None, kind="secondary", icon=None,
+                 width=None, height=34, font_size=13, weight=None, tooltip=None):
+        self._kind = kind
+        self._text = text
+        self._command = command
+        self._icon_name = icon
+        self._state_enabled = True
+        self._auto_w = width is None
+        self._h_logical = height
+        self._font = F(font_size, weight or ("medium" if kind == "primary" else "regular"))
+        self._w_logical = width or 90
+        self._hover = False
+        super().__init__(master, bg=parent_bg(master), highlightthickness=0, bd=0,
+                         cursor="hand2", height=S(height))
+        self._poly = None
+        self._icon_item = None
+        self._text_item = None
+        self._compute_width()
+        super().configure(width=S(self._w_logical), height=S(height))
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Configure>", lambda e: self._redraw())
+        if tooltip:
+            Tooltip(self, tooltip)
+
+    def _compute_width(self):
+        if not self._auto_w:
+            return
+        tw = self._font.measure(self._text or "")
+        iw = S(16) + S(7) if self._icon_name else 0
+        self._w_logical = max(64, int(round((tw + iw + S(30)) / SCALE)))
+
+    def _colors(self):
+        kind = self._kind
+        if kind == "primary":
+            return C("primary"), (C("primary_hover") if self._hover else C("primary")), C("on_primary"), None
+        if kind == "secondary":
+            return (C("hover") if self._hover else C("surface")), C("border3") if self._hover else C("border2"), C("text"), None
+        if kind == "soft":
+            return (C("active") if self._hover else C("subtle")), C("active") if self._hover else C("subtle"), C("text"), None
+        if kind == "danger_ghost":
+            return (C("danger_soft") if self._hover else parent_bg(self.master)), (C("danger_soft") if self._hover else parent_bg(self.master)), C("red"), None
+        # ghost
+        pbg = parent_bg(self.master)
+        return (C("hover") if self._hover else pbg), (C("hover") if self._hover else pbg), C("text"), None
+
+    def _redraw(self):
+        super().configure(bg=parent_bg(self.master))
+        bg, border, fg, _ = self._colors()
+        if not self._state_enabled:
+            fg = C("text3")
+            bg = C("subtle") if self._kind == "primary" else bg
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            w, h = S(self._w_logical), S(self._h_logical)
+        self._poly = draw_rr(self, self._poly, 0.8, 0.8, w - 0.8, h - 0.8, S(8),
+                fill=bg, outline=border or "", width=1)
+        icon_sz = S(15)
+        iw = icon_sz if self._icon_name else 0
+        gap = S(7) if self._icon_name and self._text else 0
+        tw = self._font.measure(self._text or "") if self._text else 0
+        total = iw + gap + tw
+        x = max(S(10), int((w - total) / 2))
+        if self._icon_name:
+            im = ImageTk.PhotoImage(icon_image(self._icon_name, fg, max(12, icon_sz)))
+            self._icon_photo_ref = im
+            if self._icon_item is None:
+                self._icon_item = self.create_image(x + icon_sz / 2, h / 2, image=im)
+            else:
+                self.itemconfigure(self._icon_item, image=im)
+                self.coords(self._icon_item, x + icon_sz / 2, h / 2)
+        else:
+            if self._icon_item is not None:
+                self.delete(self._icon_item)
+                self._icon_item = None
+        if self._text:
+            tx = x + iw + gap if self._icon_name else w / 2
+            anchor = "w" if self._icon_name else "center"
+            if self._text_item is None:
+                self._text_item = self.create_text(tx, h / 2, text=self._text, font=self._font, fill=fg, anchor=anchor)
+            else:
+                self.itemconfigure(self._text_item, text=self._text, fill=fg, font=self._font, anchor=anchor)
+                self.coords(self._text_item, tx, h / 2)
+        elif self._text_item is not None:
+            self.delete(self._text_item)
+            self._text_item = None
+
+    def set(self, text=None, state=None, kind=None):
+        if text is not None:
+            self._text = text
+            self._compute_width()
+            super().configure(width=S(self._w_logical))
+        if state is not None:
+            self._state_enabled = state in ("normal", True)
+            super().configure(cursor="hand2" if self._state_enabled else "arrow")
+        if kind is not None:
+            self._kind = kind
+        self._redraw()
+
+    configure = set
+    config = set
+
+    def _on_enter(self, _e):
+        self._hover = True
+        self._redraw()
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self._redraw()
+
+    def _on_click(self, e):
+        if not self._state_enabled:
+            return
+        if 0 <= e.x <= (self.winfo_width() or 999) and 0 <= e.y <= (self.winfo_height() or 999) and self._command:
+            self._command()
+
+
+class IconButton(tk.Canvas):
+    def __init__(self, master, icon, command=None, size=30, icon_size=16, tooltip=None,
+                 color_key="text2", hover_bg=None, hover_fg=None, rounded=8, square_hover=False):
+        self._icon = icon
+        self._command = command
+        self._size = size
+        self._icon_size = icon_size
+        self._color_key = color_key
+        self._hover_bg = hover_bg
+        self._hover_fg = hover_fg
+        self._rounded = rounded
+        self._hover = False
+        super().__init__(master, bg=parent_bg(master), width=S(size), height=S(size),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._poly = None
+        self._img_item = None
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self.bind("<Configure>", lambda e: self._redraw() if e.width >= 8 else None)
+        self._redraw()
+        if tooltip:
+            Tooltip(self, tooltip)
+
+    def _redraw(self):
+        super().configure(bg=parent_bg(self.master))
+        if self._hover:
+            bg = self._hover_bg or C("hover")
+        else:
+            bg = parent_bg(self.master)
+        fg = (self._hover_fg if (self._hover and self._hover_fg) else
+              C(self._color_key) if self._color_key in PALETTE else self._color_key)
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            w = h = S(self._size)
+        self._poly = draw_rr(self, self._poly, 0, 0, w, h, S(self._rounded),
+                fill=bg, outline="")
+        im = ImageTk.PhotoImage(icon_image(self._icon, fg, S(self._icon_size)))
+        self._icon_photo_ref = im
+        if self._img_item is None:
+            self._img_item = self.create_image(w / 2, h / 2, image=im)
+        else:
+            self.itemconfigure(self._img_item, image=im)
+            self.coords(self._img_item, w / 2, h / 2)
+
+    def set_icon(self, icon):
+        self._icon = icon
+        self._redraw()
+
+    def _on_enter(self, _e):
+        self._hover = True
+        self._redraw()
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self._redraw()
+
+    def _on_click(self, e):
+        if 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height() and self._command:
+            self._command()
+
+
+class Entry(tk.Canvas):
+    def __init__(self, master, placeholder="", width=None, height=36, font_size=13,
+                 justify="left", command=None):
+        super().__init__(master, bg=parent_bg(master), highlightthickness=0, bd=0,
+                         height=S(height), width=S(width) if width else 120)
+        self._placeholder = placeholder or ""
+        self._ph_on = False
+        self._cmd = command
+        self._font = F(font_size)
+        self._poly = None
+        self.entry = tk.Entry(self, font=self._font, bd=0, highlightthickness=0,
+                             bg=C("surface"), fg=C("text"),
+                             relief="flat", justify=justify, insertwidth=1)
+        self._poly = draw_rr(self, None, 0.6, 0.6, (self.winfo_width() or S(width or 120)) - 0.6,
+                             S(height) - 0.6, S(8), fill=C("surface"), outline=C("border2"), width=1)
+        self.entry.place(x=S(12), y=0, relheight=1.0, height=-S(6), relwidth=1.0, width=-S(24))
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self.entry.bind("<KeyRelease>", self._on_key)
+        self.bind("<Button-1>", lambda e: self.entry.focus_set())
+        self._show_placeholder()
+        self.bind("<Configure>", self._on_cfg)
+
+    def _on_cfg(self, e):
+        self.entry.configure(bg=C("surface"))
+        if self._ph_on:
+            self.entry.configure(fg=C("text3"))
+        elif self._placeholder and self.entry.get() != self._placeholder:
+            self.entry.configure(fg=C("text"))
+        self._poly = draw_rr(self, self._poly, 0.6, 0.6, max(2, e.width) - 0.6, max(2, e.height) - 0.6,
+                S(8), fill=C("surface"), outline=(C("accent") if self.entry == self.focus_get() else C("border2")), width=1)
+
+    def _show_placeholder(self):
+        if self._placeholder and not self.entry.get():
+            self._ph_on = True
+            self.entry.configure(fg=C("text3"))
+            self.entry.insert(0, self._placeholder)
+
+    def _on_focus_in(self, _e):
+        self.configure(border_color=C("accent")) if False else None
+        self._poly = draw_rr(self, self._poly, 0.6, 0.6, self.winfo_width() - 0.6, self.winfo_height() - 0.6,
+                S(8), fill=C("surface"), outline=C("accent"), width=1)
+        if self._ph_on:
+            self.entry.delete(0, "end")
+            self._ph_on = False
+            self.entry.configure(fg=C("text"))
+
+    def _on_focus_out(self, _e):
+        self._poly = draw_rr(self, self._poly, 0.6, 0.6, self.winfo_width() - 0.6, self.winfo_height() - 0.6,
+                S(8), fill=C("surface"), outline=C("border2"), width=1)
+        self._show_placeholder()
+
+    def _on_key(self, e):
+        if self._ph_on:
+            return
+        if self._cmd:
+            self._cmd()
+
+    def bind(self, seq, func=None, add=None):
+        if seq == "<Configure>" or func is None:
+            return super().bind(seq, func, add=add) if func is not None else super().bind(seq)
+        return self.entry.bind(seq, func, add=add)
+
+    def get(self) -> str:
+        return "" if self._ph_on else self.entry.get()
+
+    def set(self, text):
+        self.entry.configure(bg=C("surface"))
+        self.entry.delete(0, "end")
+        self._ph_on = False
+        if text:
+            self.entry.insert(0, str(text))
+            self.entry.configure(fg=C("text"))
+        else:
+            self._show_placeholder()
+
+    def insert(self, pos, text):
+        if self._ph_on:
+            self.entry.delete(0, "end")
+            self._ph_on = False
+            self.entry.configure(fg=C("text"))
+        self.entry.insert(pos, text)
+
+    def delete(self, first, last=None):
+        self.entry.delete(first, last)
+        if not self.entry.get() and self._placeholder:
+            self.after_idle(self._show_placeholder)
+
+
+class Switch(tk.Canvas):
+    def __init__(self, master, value=False, command=None):
+        self._value = bool(value)
+        self._command = command
+        super().__init__(master, bg=parent_bg(master), width=S(36), height=S(24),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._track = None
+        self._knob = None
+        self._redraw()
+        self.bind("<ButtonRelease-1>", self._toggle)
+
+    def _redraw(self):
+        super().configure(bg=parent_bg(self.master))
+        w, h = S(36), S(24)
+        ty1, ty2 = S(3), h - S(3)
+        self._track = draw_rr(self, self._track, 1, ty1, w - 1, ty2, (ty2 - ty1) / 2,
+                fill=C("primary") if self._value else C("thumb"), outline="")
+        kr = S(8.5)
+        cx = (w - kr - S(3)) if self._value else (kr + S(3))
+        if self._knob is None:
+            self._knob = self.create_oval(cx - kr, h / 2 - kr, cx + kr, h / 2 + kr,
+                                          fill=C("surface") if self._value else "#FFFFFF", outline="")
+        else:
+            self.coords(self._knob, cx - kr, h / 2 - kr, cx + kr, h / 2 + kr)
+            self.itemconfigure(self._knob, fill=(C("surface") if self._value else "#FFFFFF"))
+
+    def get(self) -> bool:
+        return self._value
+
+    def set(self, v, fire=False):
+        self._value = bool(v)
+        self._redraw()
+        if fire and self._command:
+            self._command(self._value)
+
+    def _toggle(self, _e=None):
+        self.set(not self._value, fire=True)
+
+
+class Segmented(tk.Canvas):
+    def __init__(self, master, values, default=None, command=None, font_size=12.5, height=33):
+        self.values = list(values)
+        self._value = default if default in self.values else (self.values[0] if self.values else "")
+        self._command = command
+        self._font = F(font_size, "medium")
+        self._font_reg = F(font_size)
+        self._height = height
+        widths = []
+        for v in self.values:
+            tw = self._font.measure(v)
+            widths.append(max(S(52), tw + S(24)))
+        self._widths = widths
+        total_w = sum(widths) + S(6)
+        super().__init__(master, bg=parent_bg(master), width=total_w, height=S(height),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._base = None
+        self._active_pill = None
+        self._texts = []
+        self._hover_idx = -1
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", self._leave)
+        self._redraw()
+
+    def _redraw(self):
+        super().configure(bg=parent_bg(self.master))
+        w = sum(self._widths) + S(6)
+        h = S(self._height)
+        pad = S(3)
+        self._base = draw_rr(self, self._base, 0, 0, w, h, S(9), fill=C("subtle"), outline="", width=0)
+        x = pad
+        for i, v in enumerate(self.values):
+            sw = self._widths[i]
+            cx = x + sw / 2
+            fg = C("text") if v == self._value else C("text2")
+            fnt = self._font if v == self._value else self._font_reg
+            if len(self._texts) <= i:
+                self._texts.append(self.create_text(cx, h / 2, text=v, font=fnt, fill=fg))
+            else:
+                self.itemconfigure(self._texts[i], text=v, font=fnt, fill=fg)
+                self.coords(self._texts[i], cx, h / 2)
+            x += sw
+        # 选中胶囊放在文字下层
+        idx = self.values.index(self._value) if self._value in self.values else 0
+        ax1 = pad + sum(self._widths[:idx])
+        ax2 = ax1 + self._widths[idx]
+        self._active_pill = draw_rr(self, self._active_pill, ax1, pad, ax2, h - pad, S(7),
+                fill=C("surface"), outline=C("border2"), width=1)
+        if self._base is not None:
+            self.tag_raise(self._active_pill, self._base)
+        for t in self._texts:
+            self.tag_raise(t, self._active_pill)
+
+    def _click(self, e):
+        pad = S(3)
+        if e.x < pad or e.x > sum(self._widths) + pad:
+            return
+        x = pad
+        for i, sw in enumerate(self._widths):
+            if x <= e.x <= x + sw:
+                self.set(self.values[i], fire=True)
+                return
+            x += sw
+
+    def _motion(self, e):
+        pad = S(3)
+        x = pad
+        idx = -1
+        for i, sw in enumerate(self._widths):
+            if x <= e.x <= x + sw:
+                idx = i
+                break
+            x += sw
+        if idx != self._hover_idx:
+            self._hover_idx = idx
+
+    def _leave(self, _e):
+        self._hover_idx = -1
+
+    def get(self):
+        return self._value
+
+    def set(self, value, fire=False):
+        if value not in self.values:
+            return
+        self._value = value
+        self._redraw()
+        if fire and self._command:
+            self._command(value)
+
+    def configure(self, **kw):
+        if "values" in kw:
+            self.values = list(kw.pop("values"))
+            fnt = self._font
+            widths = [max(S(52), fnt.measure(v) + S(24)) for v in self.values]
+            self._widths = widths
+            if self._value not in self.values and self.values:
+                self._value = self.values[0]
+            super().configure(width=sum(widths) + S(6), height=S(self._height))
+        if kw:
+            super().configure(**kw)
+        self._redraw()
+
+
+class MenuSelect(tk.Canvas):
+    def __init__(self, master, values, default=None, width=200, command=None, font_size=13):
+        self.values = list(values)
+        self._value = default if default in self.values else (self.values[0] if self.values else "")
+        self._command = command
+        self._width = width
+        self._font = F(font_size)
+        self._hover = False
+        self._popup = None
+        super().__init__(master, bg=parent_bg(master), width=S(width), height=S(34),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._poly = None
+        self._txt = None
+        self._chev = None
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<ButtonRelease-1>", self._open_popup)
+        self._redraw()
+
+    def _redraw(self):
+        super().configure(bg=parent_bg(self.master))
+        w, h = S(self._width), S(34)
+        self._poly = draw_rr(self, self._poly, 0.6, 0.6, w - 0.6, h - 0.6, S(8),
+                fill=C("surface"), outline=C("border3") if self._hover else C("border2"), width=1)
+        txt = fit_text(self._value, self._font, w - S(44))
+        if self._txt is None:
+            self._txt = self.create_text(S(12), h / 2, text=txt, font=self._font, fill=C("text"), anchor="w")
+        else:
+            self.itemconfigure(self._txt, text=txt)
+            self.coords(self._txt, S(12), h / 2)
+        im = ImageTk.PhotoImage(icon_image("chev_down", C("text3"), S(14)))
+        self._chev_photo_ref = im
+        if self._chev is None:
+            self._chev = self.create_image(w - S(16), h / 2, image=im)
+        else:
+            self.itemconfigure(self._chev, image=im)
+            self.coords(self._chev, w - S(16), h / 2)
+
+    def _enter(self, _e):
+        self._hover = True
+        self._redraw()
+
+    def _leave(self, _e):
+        self._hover = False
+        self._redraw()
+
+    def configure(self, **kw):
+        if "values" in kw:
+            self.values = list(kw.pop("values"))
+            if self._value not in self.values and self.values:
+                self._value = self.values[0]
+            self._redraw()
+        if kw:
+            super().configure(**kw)
+
+    def cget(self, key):
+        if key == "values":
+            return tuple(self.values)
+        return super().cget(key)
+
+    def get(self):
+        return self._value
+
+    def set(self, value):
+        self._value = str(value)
+        self._redraw()
+
+    def _open_popup(self, _e=None):
+        if self._popup is not None:
+            self._close_popup()
+            return
+        self._redraw()
+        root = self.winfo_toplevel()
+        pop = tk.Toplevel(self)
+        self._popup = pop
+        pop.overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg=C("border2"))
+        holder = tk.Frame(pop, bg=C("surface"), padx=S(4), pady=S(4))
+        holder.pack(fill="both", expand=True, padx=1, pady=1)
+
+        max_tw = max([self._font.measure(v) for v in self.values] + [S(80)])
+        pw = min(max(S(self._width), max_tw + S(54)), S(360))
+
+        def close(*_):
+            if self._popup is pop:
+                self._popup = None
+            try:
+                pop.grab_release()
+            except Exception:
+                pass
+            try:
+                pop.destroy()
+            except Exception:
+                pass
+
+        for v in self.values:
+            sel = (v == self._value)
+            lbl = tk.Label(
+                holder,
+                text=(f"✓  {v}" if sel else f"    {v}"),
+                font=F(13, "medium") if sel else F(13),
+                bg=C("subtle") if sel else C("surface"),
+                fg=C("accent") if sel else C("text"),
+                anchor="w", justify="left", padx=S(10), pady=S(8),
+            )
+            lbl.pack(fill="x")
+
+            def on_enter(_ev, l=lbl):
+                l.configure(bg=C("hover"))
+
+            def on_leave(_ev, l=lbl, val=v):
+                l.configure(bg=C("subtle") if val == self._value else C("surface"))
+
+            def on_pick(_ev, val=v):
+                self.set(val)
+                close()
+                if self._command:
+                    self._command(val)
+                return "break"
+
+            lbl.bind("<Enter>", on_enter)
+            lbl.bind("<Leave>", on_leave)
+            lbl.bind("<Button-1>", on_pick)
+
+        pop.update_idletasks()
+        ph = pop.winfo_reqheight()
+        max_h = S(330)
+        if ph > max_h:
+            # 保持简洁：限制高度（常用选项均小于该高度）
+            pass
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + S(4)
+        # 显示器工作区边缘防溢出
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            class RECT(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+            # 找当前鼠标所在显示器工作区
+            pt_x, pt_y = int(self.winfo_pointerx()), int(self.winfo_pointery())
+            mon = u.MonitorFromPoint(ctypes.c_long(pt_x) | (ctypes.c_ulong(pt_y & 0xFFFFFFFF) << 32 & 0), 1) if False else None
+            # 简化：若底部超出屏幕高度则向上弹出
+            sh = root.winfo_screenheight()
+            if y + min(ph, max_h) > sh - 40:
+                y = self.winfo_rooty() - min(ph, max_h) - S(4)
+        except Exception:
+            pass
+        pop.geometry(f"{int(pw)}x{int(min(ph, max_h))}+{int(x)}+{int(y)}")
+        pop.bind("<Button-1>", close)
+        pop.bind("<Escape>", close)
+        pop.bind("<FocusOut>", lambda _ev: pop.after(80, lambda: close() if pop.winfo_exists() and pop.focus_get() is None else None))
+        try:
+            pop.focus_set()
+            pop.grab_set()
+        except Exception:
+            pass
+
+
+def is_descendant(root_w, maybe_child) -> bool:
+    w = maybe_child
+    while w is not None:
+        if w == root_w:
+            return True
+        w = getattr(w, "master", None)
+    return False
+
+
+def bind_row_hover(rf, on_change, on_click=None, on_double=None):
+    """给行容器及全部后代绑定悬停（忽略行内子控件间移动）与点击事件。"""
+    def _inside():
+        w = rf.winfo_containing(rf.winfo_pointerx(), rf.winfo_pointery())
+        return is_descendant(rf, w)
+
+    def enter(_e):
+        on_change(True)
+
+    def leave(_e):
+        rf.after(25, lambda: on_change(False) if rf.winfo_exists() and not _inside() else None)
+
+    def click(_e):
+        if on_click:
+            on_click()
+        return None
+
+    def dbl(_e):
+        if on_double:
+            on_double()
+        return "break"
+
+    rf.bind("<Enter>", enter)
+    rf.bind("<Leave>", leave)
+    if on_click:
+        rf.bind("<Button-1>", click)
+    if on_double:
+        rf.bind("<Double-1>", dbl)
+    for ch in rf.winfo_children():
+        ch.bind("<Enter>", enter)
+        ch.bind("<Leave>", leave)
+        if on_click:
+            ch.bind("<Button-1>", click)
+        if on_double:
+            ch.bind("<Double-1>", dbl)
+        bind_row_hover(ch, on_change, on_click, on_double)
+
+
+class SmoothScroll(tk.Frame):
+    """5px 细悬浮滚动条 + 惯性平滑滚轮的垂直滚动容器。"""
+
+    def __init__(self, master, bg=None, gutter=12):
+        bg = bg or C("surface")
+        super().__init__(master, bg=bg)
+        self._bg = bg
+        self._gutter = gutter
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, yscrollincrement=1)
+        self.canvas.pack(fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self._thumb = self.canvas.create_polygon(*(rr_points(0, 0, 5, 30, 2.5)), fill=C("thumb"), outline="", width=0)
+        self._thumb_box = (0, 0, 0, 0)
+        self._cur_px = 0.0
+        self._target_px = 0.0
+        self._anim_job = None
+        self._drag = None
+
+        self.canvas.bind("<Configure>", self._on_canvas_cfg)
+        self.inner.bind("<Configure>", self._on_inner_cfg)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+
+    def _on_canvas_cfg(self, _e):
+        cw = max(50, self.canvas.winfo_width())
+        self.canvas.itemconfigure(self._win, width=max(40, cw - S(self._gutter)))
+        self._update_region()
+        self._sync_thumb()
+
+    def _on_inner_cfg(self, _e):
+        self._update_region()
+        self._sync_thumb()
+
+    def _total_h(self) -> int:
+        return max(self.inner.winfo_reqheight(), self.canvas.winfo_height(), 1)
+
+    def max_scroll(self) -> float:
+        return float(max(0, self._total_h() - self.canvas.winfo_height()))
+
+    def _update_region(self):
+        cw = max(50, self.canvas.winfo_width() - S(self._gutter))
+        th = max(self.inner.winfo_reqheight(), self.canvas.winfo_height())
+        self.canvas.configure(scrollregion=(0, 0, cw, th))
+
+    def _sync_thumb(self):
+        ch = self.canvas.winfo_height()
+        total = self._total_h()
+        if total <= ch + 2 or ch < 20:
+            self.canvas.itemconfigure(self._thumb, state="hidden")
+            self._thumb_box = (0, 0, 0, 0)
+            return
+        self.canvas.itemconfigure(self._thumb, state="normal")
+        cw = self.canvas.winfo_width()
+        margin_y = S(6)
+        track_h = max(20, ch - margin_y * 2)
+        th = max(S(28), track_h * ch / total)
+        frac = max(0.0, min(1.0, self.canvas.yview()[0] if total > ch else 0.0))
+        top = margin_y + (track_h - th) * frac
+        x2 = cw - S(4)
+        x1 = x2 - S(5)
+        self._thumb_box = (x1, top, x2, top + th)
+        pts = rr_points(x1, top, x2, top + th, S(2.5))
+        self.canvas.coords(self._thumb, *pts)
+        self.canvas.tag_raise(self._thumb)
+
+    def wheel(self, delta):
+        ms = self.max_scroll()
+        if ms <= 0:
+            return False
+        step = -float(delta) * 0.82 * SCALE
+        # 单次大滚轮适度封顶，触控板小步进保持线性
+        if abs(step) > S(170):
+            step = S(170) if step > 0 else -S(170)
+        target = max(0.0, min(ms, self._target_px + step))
+        if abs(target - self._target_px) < 0.5 and abs(target - self._cur_px) < 1:
+            return False
+        self._target_px = target
+        self._cur_px = self._current_from_view() if self._anim_job is None else self._cur_px
+        if self._anim_job is None:
+            self._anim_job = self.after(16, self._anim)
+        return True
+
+    def _current_from_view(self) -> float:
+        return float(self.canvas.yview()[0]) * self._total_h()
+
+    def _anim(self):
+        self._anim_job = None
+        ms = self.max_scroll()
+        self._target_px = max(0.0, min(ms, self._target_px))
+        diff = self._target_px - self._cur_px
+        if abs(diff) < 0.7:
+            self._cur_px = self._target_px
+        else:
+            self._cur_px += diff * 0.38
+        total = self._total_h()
+        self.canvas.yview_moveto(max(0.0, self._cur_px) / max(total, 1))
+        self._sync_thumb()
+        if abs(self._target_px - self._cur_px) >= 0.7:
+            self._anim_job = self.after(16, self._anim)
+
+    def scroll_to_top(self):
+        self._cur_px = self._target_px = 0.0
+        self.canvas.yview_moveto(0.0)
+        self._sync_thumb()
+
+    def _on_press(self, e):
+        cw = self.canvas.winfo_width()
+        if e.x < cw - S(18):
+            return
+        x1, y1, x2, y2 = self._thumb_box
+        if y1 - 4 <= e.y <= y2 + 4 and self._thumb_box != (0, 0, 0, 0):
+            self._drag = (e.y_root, self.canvas.yview()[0] * self._total_h())
+        else:
+            ms = self.max_scroll()
+            page = self.canvas.winfo_height() * 0.85
+            self._target_px = self._cur_px = max(0.0, min(ms, self._cur_px + (page if e.y > y2 else -page)))
+            total = self._total_h()
+            self.canvas.yview_moveto(self._cur_px / max(total, 1))
+            self._sync_thumb()
+
+    def _on_motion(self, e):
+        if not self._drag:
+            return
+        start_y, start_px = self._drag
+        track_h = max(1.0, self.canvas.winfo_height() - S(12))
+        thumb_ratio = track_h / max(track_h, self._total_h())
+        px_per_unit = track_h * (1.0 - thumb_ratio) / max(1.0, self.max_scroll())
+        # 直接按滚动条轨道比例换算像素位移
+        frac_per_px = 1.0 / max(1.0, track_h)
+        ms = self.max_scroll()
+        new_px = start_px + (e.y_root - start_y) * (ms / max(1.0, track_h * (1 - S(28) / track_h)))
+        new_px = max(0.0, min(ms, new_px))
+        self._cur_px = self._target_px = new_px
+        total = self._total_h()
+        self.canvas.yview_moveto(new_px / max(total, 1))
+        self._sync_thumb()
+
+    def _on_release(self, _e):
+        self._drag = None
+
+
+class DataTable(tk.Frame):
+    """固定表头 + 自绘行 + 分页的数据表。列宽按权重与最小宽度精确分配。"""
+
+    def __init__(self, master, columns, render_row, row_height=60, page_size=30, on_double=None):
+        super().__init__(master, bg=C("surface"))
+        self.columns = columns
+        self.render_row = render_row
+        self.row_h = row_height
+        self.page_size = page_size
+        self._in_set_rows = False
+        self.on_double = on_double
+        self.rows = []
+        self.page = 0
+        self.selected_key = None
+        self._key_fn = lambda r, i: r.get("id", i)
+        self._row_frames = []
+        self._col_widths = []
+
+        self.header = tk.Frame(self, bg=C("shell"), height=S(38))
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        self.header_hairline = tk.Frame(self, bg=C("border2"), height=1)
+        self.header_hairline.pack(fill="x")
+
+        self.scroll = SmoothScroll(self, bg=C("surface"))
+        self.scroll.pack(fill="both", expand=True)
+
+        self.footer = tk.Frame(self, bg=C("surface"), height=S(44))
+        self.footer.pack(fill="x", side="bottom")
+        self.footer.pack_propagate(False)
+        self.foot_hair = tk.Frame(self, bg=C("border1"), height=1)
+        self.foot_hair.pack(fill="x", side="bottom")
+
+        self.count_lbl = tk.Label(self.footer, text="", font=F(12), bg=C("surface"), fg=C("text3"), anchor="w")
+        self.count_lbl.pack(side="left", padx=(S(4), 0))
+
+        pg_box = tk.Frame(self.footer, bg=C("surface"))
+        pg_box.pack(side="right")
+        self.prev_btn = Button(pg_box, text="上一页", kind="ghost", height=28, font_size=12,
+                               command=self._prev_page)
+        self.prev_btn.pack(side="left", padx=S(3))
+        self.page_lbl = tk.Label(pg_box, text="1 / 1", font=F(12, mono=True), bg=C("surface"), fg=C("text2"), width=8)
+        self.page_lbl.pack(side="left")
+        self.next_btn = Button(pg_box, text="下一页", kind="ghost", height=28, font_size=12,
+                               command=self._next_page)
+        self.next_btn.pack(side="left", padx=S(3))
+
+        self.header.bind("<Configure>", lambda e: self._relayout())
+        self.scroll.canvas.bind("<Configure>", lambda e: self.after_idle(self._relayout), add="+")
+        self.header_labels = []
+        for col in self.columns:
+            lbl = tk.Label(self.header, text=col["title"], font=F(12, "medium"), bg=C("shell"),
+                           fg=C("text3"), anchor=col.get("align", "w"), bd=0)
+            self.header_labels.append(lbl)
+        self.empty_frame = tk.Frame(self.scroll.inner, bg=C("surface"))
+        self.empty_title = tk.Label(self.empty_frame, text="暂无数据", font=F(14, "medium"),
+                                    bg=C("surface"), fg=C("text2"))
+        self.empty_sub = tk.Label(self.empty_frame, text="", font=F(12),
+                                  bg=C("surface"), fg=C("text3"))
+        self.empty_title.pack()
+        self.empty_sub.pack(pady=(S(6), 0))
+
+    def set_key_fn(self, fn):
+        self._key_fn = fn
+
+    def set_empty_text(self, title, sub=""):
+        self.empty_title.configure(text=title)
+        self.empty_sub.configure(text=sub)
+
+    def _compute_widths(self, total_w: int) -> list[int]:
+        fixed_cols = []
+        flex_cols = []
+        for i, c in enumerate(self.columns):
+            if c.get("fixed"):
+                fixed_cols.append((i, S(c["fixed"])))
+            else:
+                flex_cols.append((i, max(S(48), S(c.get("min", 90))), float(c.get("flex", 1.0))))
+        fixed_sum = sum(w for _, w in fixed_cols)
+        avail = max(0, total_w - fixed_sum - S(4))
+        min_sum = sum(m for _, m, _ in flex_cols)
+        widths = {}
+        for i, w in fixed_cols:
+            widths[i] = w
+        if avail >= min_sum:
+            extra = avail - min_sum
+            wsum = sum(w for _, _, w in flex_cols) or 1.0
+            acc = min_sum
+            for i, m, fw in flex_cols:
+                w = int(round(m + extra * fw / wsum))
+                widths[i] = w
+                acc += w - m
+        else:
+            scale = avail / max(1, min_sum)
+            for i, m, _ in flex_cols:
+                widths[i] = max(36, int(round(m * scale)))
+        out = [widths[i] for i in range(len(self.columns))]
+        diff = total_w - sum(out)
+        if flex_cols and diff:
+            out[flex_cols[0][0]] += diff
+        return out
+
+    def _relayout(self):
+        hw = self.header.winfo_width()
+        if hw < 50:
+            return
+        widths = self._compute_widths(hw - S(self.scroll._gutter))
+        self._col_widths = widths
+        ch = self.scroll.canvas.winfo_height()
+        if ch >= S(200) and not self._in_set_rows:
+            fit_ps = max(3, (ch - S(6)) // max(1, S(self.row_h)))
+            if fit_ps != self.page_size:
+                self.page_size = fit_ps
+                if self.rows:
+                    self.after_idle(self._repaginate_fit)
+        x = S(4)
+        for i, col in enumerate(self.columns):
+            w = widths[i]
+            lbl = self.header_labels[i]
+            pad_l = S(12)
+            lbl.place(x=x + pad_l, y=0, width=max(20, w - pad_l - S(10)), height=S(38))
+            x += w
+        # 已渲染行同步列宽（仅 place 尺寸变化，不触发内容重排）
+        for rf in self._row_frames:
+            try:
+                cells = rf._cells
+                cx = S(4)
+                for i, cf in enumerate(cells):
+                    cf.place_configure(x=cx, width=widths[i], relheight=1.0)
+                    cx += widths[i]
+            except Exception:
+                pass
+
+    def _repaginate_fit(self):
+        if not self._in_set_rows and self.rows and self.winfo_exists():
+            self.set_rows(self.rows, keep_page=True)
+
+    def set_rows(self, rows, keep_page=True):
+        self._in_set_rows = True
+        if not keep_page:
+            self.page = 0
+        self.rows = list(rows)
+        total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
+        self.page = max(0, min(self.page, total_pages - 1))
+        for f in self._row_frames:
+            try:
+                f.destroy()
+            except Exception:
+                pass
+        self._row_frames = []
+
+        if not self.rows:
+            self.empty_frame.pack(fill="both", expand=True, pady=S(90))
+            self.empty_frame.place_forget() if False else None
+            self.scroll._sync_thumb()
+        else:
+            if self.empty_frame.winfo_ismapped():
+                self.empty_frame.pack_forget()
+            start = self.page * self.page_size
+            end = min(len(self.rows), start + self.page_size)
+            for idx in range(start, end):
+                r = self.rows[idx]
+                key = self._key_fn(r, idx)
+                rf = tk.Frame(self.scroll.inner, bg=C("surface"), height=S(self.row_h))
+                rf.pack(fill="x")
+                rf.pack_propagate(False)
+                hair = tk.Frame(rf, bg=C("border1"), height=1)
+                hair.place(relx=0.0, rely=1.0, x=S(16), relwidth=1.0, width=-S(32), height=1)
+                cells = []
+                cx = S(4)
+                for col in self.columns:
+                    cf = tk.Frame(rf, bg=C("surface"))
+                    cells.append(cf)
+                    cx += 0  # 宽度在 _layout_row 中设置
+                rf._cells = cells
+                rf._row_data = r
+                rf._key = key
+
+                def bind_row(w, k=key, row=r):
+                    w.bind("<Enter>", lambda e, rf=rf: self._hover_row(rf, True))
+                    w.bind("<Leave>", lambda e, rf=rf: self._hover_row(rf, False))
+                    w.bind("<Button-1>", lambda e, k=k: self._select(k))
+                    if self.on_double:
+                        w.bind("<Double-1>", lambda e, k=k: self.on_double(k))
+
+                self._paint_row(rf)
+                self._row_frames.append(rf)
+
+        total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
+        self.count_lbl.configure(text=f"共 {len(self.rows)} 条记录" + (f" · 第 {self.page + 1} 页" if total_pages > 1 else ""))
+        self.page_lbl.configure(text=f"{self.page + 1} / {total_pages}")
+        self.prev_btn.set(state="normal" if self.page > 0 else "disabled")
+        self.next_btn.set(state="normal" if self.page < total_pages - 1 else "disabled")
+        self._in_set_rows = False
+        self.scroll.after_idle(self._relayout_and_paint)
+
+    def _relayout_and_paint(self):
+        self._relayout()
+        for rf in self._row_frames:
+            self._paint_row(rf)
+
+    def _paint_row(self, rf):
+        r = rf._row_data
+        selected = rf._key == self.selected_key
+        bg = C("active") if selected else C("surface")
+        rf.configure(bg=bg)
+        for cf in rf._cells:
+            cf.configure(bg=bg)
+            for w in list(cf.winfo_children()):
+                w.destroy()
+        widths = self._col_widths or self._compute_widths(max(600, self.header.winfo_width() - S(self.scroll._gutter)))
+        cx = S(4)
+        for i, col in enumerate(self.columns):
+            rf._cells[i].place_configure(x=cx, width=widths[i], relheight=1.0)
+            cx += widths[i]
+        self.render_row(rf, r, rf._cells)
+        rail = getattr(rf, "_rail", None)
+        if selected:
+            if rail is None:
+                rail = tk.Frame(rf, bg=C("primary"))
+                rf._rail = rail
+            rail.place(x=0, y=S(10), width=S(2.5), height=S(self.row_h - 20))
+        elif rail is not None:
+            rail.place_forget()
+        bind_row_hover(rf, lambda enter, rf=rf: self._hover_row(rf, enter),
+                       on_click=lambda rf=rf: self._select(rf._key),
+                       on_double=(lambda rf=rf: self.on_double(rf._key)) if self.on_double else None)
+
+    def _hover_row(self, rf, enter: bool):
+        bg = C("active") if rf._key == self.selected_key else (C("hover") if enter else C("surface"))
+        rf.configure(bg=bg)
+        for cf in rf._cells:
+            cf.configure(bg=bg)
+        # 递归更新普通背景 Label（非状态色标签）
+        def rec(w):
+            for ch in w.winfo_children():
+                try:
+                    if isinstance(ch, tk.Label):
+                        cur_bg = ch.cget("bg")
+                        if cur_bg in (C("surface"), C("hover"), C("active"), C("shell")):
+                            ch.configure(bg=bg)
+                except Exception:
+                    pass
+                rec(ch)
+        rec(rf)
+
+    def _select(self, key):
+        changed = key != self.selected_key
+        self.selected_key = key
+        for rf in self._row_frames:
+            self._paint_row(rf)
+        # 调用外部选择回调（通过 self.on_select）
+        cb = getattr(self, "on_select", None)
+        if cb:
+            cb(key)
+        return changed
+
+    def _prev_page(self):
+        if self.page > 0:
+            self.page -= 1
+            self.set_rows(self.rows, keep_page=True)
+            self.scroll.scroll_to_top()
+
+    def _next_page(self):
+        if (self.page + 1) * self.page_size < len(self.rows):
+            self.page += 1
+            self.set_rows(self.rows, keep_page=True)
+            self.scroll.scroll_to_top()
+
+
+def cell_label(parent, text, font_size=12.5, weight="regular", mono=False, fg_key="text",
+               x=12, y=None, relheight=None, anchor="w", pad_right=12):
+    """在单元格 Frame 内放置宽度自适应且自动省略号截断的 Label。"""
+    fg = C(fg_key) if fg_key in PALETTE else fg_key
+    fnt = F(font_size, weight, mono)
+    lbl = tk.Label(parent, text=text, font=fnt, bg=parent_bg(parent), fg=fg,
+                   anchor=anchor, justify="left", bd=0)
+    top = y if y is not None else 0
+    h = -top - S(2) if relheight is not None else S(22)
+    lbl.place(x=S(x), y=S(top) if y is not None else None, width=10, height=10)
+    # 使用 place relwidth 跟随单元格宽度
+    lbl.place_forget()
+    if y is None:
+        lbl.place(x=S(x), y=0, relwidth=1.0, width=-S(x + pad_right), relheight=1.0, anchor="nw")
+    else:
+        lbl.place(x=S(x), y=S(y), relwidth=1.0, width=-S(x + pad_right), height=S(relheight or 20), anchor=anchor)
+    state = {"last": -1}
+    full = str(text or "")
+
+    def refit(_e=None):
+        w = lbl.winfo_width()
+        if w < 12 or abs(w - state["last"]) < 3:
+            return
+        state["last"] = w
+        lbl.configure(text=fit_text(full, fnt, w - S(2)))
+
+    lbl.bind("<Configure>", refit)
+    lbl._full_text = full
+    lbl._refit_font = fnt
+    lbl.after_idle(refit)
+    return lbl
+
+
+class Modal:
+    """无边框圆角风格模态窗口（自绘标题栏与关闭按钮）。"""
+
+    def __init__(self, gui, title: str, width=520, height=380):
+        self.gui = gui
+        self.root = gui.root
+        self.win = tk.Toplevel(self.root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg=C("border3"))
+        self.win.transient(self.root)
+        w, h = S(width), S(height)
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        rw, rh = self.root.winfo_width(), self.root.winfo_height()
+        x = int(rx + max(0, (rw - w) / 2))
+        y = int(ry + max(0, (rh - h) / 2))
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.minsize(S(380), S(240))
+
+        outer = tk.Frame(self.win, bg=C("surface"), bd=0)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+        head = tk.Frame(outer, bg=C("surface"), height=S(48))
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        self.title_lbl = tk.Label(head, text=title, font=F(14.5, "medium"), bg=C("surface"), fg=C("text"), anchor="w")
+        self.title_lbl.pack(side="left", padx=(S(20), 0))
+        IconButton(head, "close", command=self.close, size=30, icon_size=14).pack(side="right", padx=(0, S(12)))
+        tk.Frame(outer, bg=C("border2"), height=1).pack(fill="x")
+
+        self.footer = tk.Frame(outer, bg=C("surface"), height=S(58))
+        self.footer.pack(fill="x", side="bottom")
+        self.footer.pack_propagate(False)
+        foot_line = tk.Frame(outer, bg=C("border1"), height=1)
+        foot_line.pack(fill="x", side="bottom")
+
+        self.body = tk.Frame(outer, bg=C("surface"))
+        self.body.pack(fill="both", expand=True)
+
+        for wgt in (head, self.title_lbl):
+            wgt.bind("<ButtonPress-1>", self._drag_start)
+            wgt.bind("<B1-Motion>", self._drag_move)
+        self.win.bind("<Escape>", lambda e: self.close())
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            self.win.grab_set()
+        except Exception:
+            pass
+        self._dx = self._dy = 0
+
+    def _drag_start(self, e):
+        self._dx, self._dy = e.x_root, e.y_root
+
+    def _drag_move(self, e):
+        nx = self.win.winfo_x() + (e.x_root - self._dx)
+        ny = self.win.winfo_y() + (e.y_root - self._dy)
+        self.win.geometry(f"+{nx}+{ny}")
+        self._dx, self._dy = e.x_root, e.y_root
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass

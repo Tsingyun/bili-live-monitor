@@ -1,104 +1,108 @@
-"""B站直播监控助手 桌面管理界面（CustomTkinter + Pillow，原生轻量桌面 UI）。
+"""B站直播监控助手 桌面管理界面（DeepSeek Harness 灵感 · 纯 Tk 自绘组件）。
 
-视觉规范：参考 Fluent 2 的冷静中性表面阶梯、1px 细边框与克制的单一强调色，
-结合现代效率工具的紧凑信息层级与清晰字阶；左侧导航栏 + 右侧内容区，
-支持系统深/浅色主题与高 DPI。关闭窗口仅隐藏到托盘并停止一切周期刷新，
-后台监控继续运行。
+设计语言：
+- 素雅克制：浅灰外壳 + 主内容纯白画布（左上角 16px 圆角），墨黑主按钮、单一克制的蓝强调色，
+  状态色只出现在小圆点与极少量状态文字上，不堆砌彩色卡片与装饰。
+- 无边框自绘窗口栏：与外壳融为一体的最小化 / 最大化 / 关闭按钮、拖拽移动、边缘缩放、
+  双击顶栏最大化；关闭窗口仅隐藏到托盘并停止周期刷新。
+- 字体：进程内私有加载开源思源黑体 CN + JetBrains Mono（SIL OFL），像素字号精确渲染。
+- 图标：4x 超采样 Pillow 线性图标 + 极简声波应用图标。
 """
-import csv
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import glob
+import hashlib
 import logging
+import math
 import os
 import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog
+import winreg
 
-import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageTk
 
-from . import autostart
+from . import autostart, ui_kit as uk
 from .db import fmt_ts, fmt_dur
-from .icons import draw_tv_on_bg, ensure_app_icon
-from .monitor import STATUS_TEXT
+from .fonts import FontSpec, load_private_fonts
+from .icons import ensure_app_icon
 from .security import key_label
 from .tray import format_duration
+from .ui_icons import icon_image
 
 logger = logging.getLogger(__name__)
 
-# ---------------- 设计令牌 ----------------
-# Windows 11 自带清晰无衬线 UI 字体；中文与英数混排稳定，不依赖第三方字体文件
-FONT = "Microsoft YaHei UI"
-
-
-def F(size: int, bold: bool = False):
-    return (FONT, size, "bold") if bold else (FONT, size)
-
-
-T_PAGE = F(20, True)      # 页面标题
-T_SUB = F(11)             # 页面副标题
-T_METRIC = F(25, True)    # 指标数字
-T_METRIC_SM = F(21, True)
-T_SECTION = F(13, True)   # 分组标题
-T_BODY = F(13)            # 主要正文
-T_FORM = F(12)            # 表单标签
-T_MUTED = F(11)           # 辅助说明
-T_TINY = F(10)            # 徽标/脚注
-T_TABLE_H = (FONT, 11, "bold")
-T_TABLE = (FONT, 11)
-
-# 颜色元组：(浅色, 深色) —— 表面阶梯：画布 → 侧栏/卡片 → 内嵌面板
-C_BG = ("#f4f6f9", "#0f1116")
-C_SIDEBAR = ("#ffffff", "#161920")
-C_CARD = ("#ffffff", "#1b1f27")
-C_CARD_ALT = ("#f7f8fb", "#222732")
-C_INNER = ("#f8fafc", "#202531")
-C_TEXT = ("#181c24", "#f2f4f8")
-C_MUTED = ("#667085", "#98a2b3")
-C_PRIMARY = ("#2563eb", "#4b8bff")
-C_PRIMARY_HOVER = ("#1d4ed8", "#3b82f6")
-C_NAV_ACTIVE_BG = ("#eaf1ff", "#1c2a42")
-C_NAV_ACTIVE_TEXT = ("#1d4ed8", "#8ab6ff")
-C_BORDER = ("#e4e7ec", "#2c3240")
-C_BORDER_STRONG = ("#d0d5dd", "#3b4354")
-C_SUCCESS = ("#16a34a", "#4ade80")
-C_WARNING = ("#d97706", "#fbbf24")
-C_DANGER = ("#dc2626", "#f87171")
-C_WHITE = ("#ffffff", "#ffffff")
-
-STATUS_PILL = {
-    1: ("#dcfce7", "#14532d", "#16a34a", "#4ade80"),    # 直播中
-    2: ("#fef3c7", "#78350f", "#92400e", "#fbbf24"),    # 轮播
-    0: ("#eef1f5", "#475467", "#667085", "#98a2b3"),    # 未开播
-    -1: ("#f3e8ff", "#581c87", "#7e22ce", "#d8b4fe"),   # 未知
-    -2: ("#eef1f5", "#475467", "#667085", "#98a2b3"),   # 已暂停
+# ---------------- 设计令牌（DeepSeek Harness design-platform.css 提炼） ----------------
+LIGHT_PALETTE = {
+    "shell": "#F8F9FB",          # 侧栏 / 顶栏一体浅灰（--dsw-specific-sidebar-fill）
+    "surface": "#FFFFFF",        # 主画布纯白（--dsw-alias-bg-base）
+    "subtle": "#F2F4F7",
+    "hover": "#F2F4F7",
+    "active": "#ECEEF2",
+    "primary": "#0F1115",        # 墨黑主按钮（brand-primary / button-primary-fill）
+    "primary_hover": "#2B2F36",
+    "on_primary": "#FFFFFF",
+    "text": "#0F1115",
+    "text2": "#525860",
+    "text3": "#737982",
+    "accent": "#4176E6",         # deepseek-500
+    "accent_soft": "#EDF3FE",
+    "border1": "#F0F1F4",        # 行内细分隔线（~4% 黑）
+    "border2": "#E4E6EB",        # 常规边框（~10% 黑）
+    "border3": "#D2D6DC",        # 强边框（~16% 黑）
+    "border_outer": "#DFE2E8",
+    "thumb": "#CFD3DA",
+    "green": "#15803D",
+    "green_dot": "#22C55E",
+    "amber": "#B45309",
+    "amber_dot": "#F59E0B",
+    "red": "#D93025",
+    "red_dot": "#EF4444",
+    "gray_dot": "#A6ABB3",
+    "danger_soft": "#FEF2F2",
+    "live_soft": "#ECFDF3",
+    "live_text": "#15803D",
+    "warn_bg": "#FFFBEB",
+    "warn_border": "#F3E1B3",
+    "warn_text": "#854D0E",
 }
 
-LEVEL_LABELS = {
-    "active": "active - 默认立即亮屏",
-    "timeSensitive": "timeSensitive - 时效性通知",
-    "passive": "passive - 静默入通知列表",
-    "critical": "critical - 重要警告(破勿扰)",
-}
-LEVEL_REV = {v: k for k, v in LEVEL_LABELS.items()}
-THEME_LABELS = {"System": "跟随系统", "Light": "浅色", "Dark": "深色"}
-THEME_REV = {v: k for k, v in THEME_LABELS.items()}
-GROUP_MODE_LABELS = {"app": "按直播监控项目分组", "anchor": "按主播分组"}
-GROUP_MODE_REV = {v: k for k, v in GROUP_MODE_LABELS.items()}
-
-COMMON_SOUNDS = [
-    "默认铃声(留空)", "minuet", "alarm", "bell", "birdsong", "bloom", "calypso", "chime", "choo",
-    "descent", "electronic", "fanfare", "glass", "gotosleep", "horn", "ladder", "mailsent",
-    "multiwayinvitation", "newmail", "newsflash", "noir", "paymentsuccess", "shake",
-    "sherwoodforest", "silence", "spell", "suspense", "telegraph", "tiptoes", "typewriters", "update",
-]
-
-PAGE_SUBTITLES = {
-    "监控概览": "运行状态、最近检测与常用操作",
-    "主播管理": "添加主播、单独开关监控与开播提醒",
-    "直播历史": "仅记录程序实际监测到的场次，接口时间与检测时间分开展示",
-    "推送记录": "查看通知送达结果，失败条目可手动重发",
-    "程序设置": "Bark 推送、通知样式、检测行为与系统维护",
+DARK_PALETTE = {
+    "shell": "#1B1B1C",
+    "surface": "#151517",
+    "subtle": "#222224",
+    "hover": "#262628",
+    "active": "#2D2D30",
+    "primary": "#F9FAFB",        # 深色下主按钮白底黑字（Harness 同款）
+    "primary_hover": "#DCDEE4",
+    "on_primary": "#151517",
+    "text": "#F3F4F6",
+    "text2": "#A3A8B0",
+    "text3": "#7E838C",
+    "accent": "#6E97F2",
+    "accent_soft": "#1C2A45",
+    "border1": "#222225",
+    "border2": "#2C2D31",
+    "border3": "#3D3E44",
+    "border_outer": "#2C2D31",
+    "thumb": "#3F4046",
+    "green": "#4ADE80",
+    "green_dot": "#22C55E",
+    "amber": "#FBBF24",
+    "amber_dot": "#F59E0B",
+    "red": "#F87171",
+    "red_dot": "#EF4444",
+    "gray_dot": "#5E636D",
+    "danger_soft": "#351C1E",
+    "live_soft": "#142C21",
+    "live_text": "#4ADE80",
+    "warn_bg": "#2D2413",
+    "warn_border": "#4B3B1D",
+    "warn_text": "#FCD34D",
 }
 
 PAGES = [
@@ -108,149 +112,196 @@ PAGES = [
     ("推送记录", "pushes"),
     ("程序设置", "settings"),
 ]
-PAGE_ICONS = dict(PAGES)
+PAGE_SUBTITLES = {
+    "监控概览": "监控状态、最近检测与常用操作",
+    "主播管理": "管理监控名单、开播提醒与主播顺序",
+    "直播历史": "按场次记录开播与下播，双击行打开直播间",
+    "推送记录": "通知送达结果与失败重试明细",
+    "程序设置": "Bark 推送、通知样式、检测行为与系统选项",
+}
+
+LEVEL_LABELS = {
+    "active": "active · 默认立即亮屏",
+    "timeSensitive": "timeSensitive · 时效性通知",
+    "passive": "passive · 静默入列表",
+    "critical": "critical · 重要提醒（破勿扰）",
+}
+LEVEL_REV = {v: k for k, v in LEVEL_LABELS.items()}
+THEME_LABELS = {"System": "跟随系统", "Light": "浅色", "Dark": "深色"}
+THEME_REV = {v: k for k, v in THEME_LABELS.items()}
+GROUP_MODE_LABELS = {"app": "按监控项目分组", "anchor": "按主播分组"}
+GROUP_MODE_REV = {v: k for k, v in GROUP_MODE_LABELS.items()}
+COMMON_SOUNDS = [
+    "默认铃声（留空）", "minuet", "alarm", "bell", "birdsong", "bloom", "calypso", "chime",
+    "choo", "descent", "electronic", "fanfare", "glass", "gotosleep", "horn", "ladder",
+    "mailsent", "multiwayinvitation", "newmail", "newsflash", "noir", "paymentsuccess",
+    "shake", "sherwoodforest", "silence", "spell", "suspense", "telegraph", "tiptoes",
+    "typewriters", "update",
+]
+SET_CATS = [
+    ("push", "Bark 推送", "pushes"),
+    ("style", "通知样式", "settings"),
+    ("monitor", "检测与通知", "refresh"),
+    ("system", "系统与外观", "panel"),
+]
+
+
+def S(v: float) -> int:
+    return uk.S(v)
+
+
+def C(key: str) -> str:
+    return uk.C(key)
+
+
+def F(size: float, weight: str = "regular", mono: bool = False):
+    return uk.F(size, weight, mono)
+
+
+def windows_prefers_dark() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+            return int(val) == 0
+    except Exception:
+        return False
 
 
 def enable_high_dpi():
-    import ctypes
     try:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
-            try:
-                ctypes.windll.user32.SetProcessDPIAware()
-            except Exception:
-                pass
+            pass
 
 
-def _nav_icon_pil(kind: str, color: str) -> Image.Image:
-    """用 Pillow 绘制 20px 线性导航图标（4x 超采样保证细线清晰）。"""
-    S = 96
-    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    w = 7
-    if kind == "overview":
-        d.rounded_rectangle((14, 14, 82, 82), radius=14, outline=color, width=w)
-        d.line((28, 62, 42, 48, 56, 54, 70, 32), fill=color, width=w, joint="curve")
-        d.ellipse((63, 25, 75, 37), fill=color)
-    elif kind == "anchors":
-        d.ellipse((34, 20, 62, 48), outline=color, width=w)
-        d.arc((18, 48, 78, 100), start=180, end=360, fill=color, width=w)
-    elif kind == "history":
-        d.ellipse((14, 14, 82, 82), outline=color, width=w)
-        d.line((48, 28, 48, 50, 64, 58), fill=color, width=w, joint="curve")
-    elif kind == "pushes":
-        d.arc((24, 18, 72, 70), start=180, end=360, fill=color, width=w)
-        d.line((24, 48, 24, 68, 72, 68, 72, 48), fill=color, width=w, joint="curve")
-        d.arc((38, 60, 58, 80), start=0, end=180, fill=color, width=w)
-        d.ellipse((44, 74, 52, 82), fill=color)
-    elif kind == "settings":
-        for y, x in ((28, 34), (48, 60), (68, 38)):
-            d.line((16, y, 80, y), fill=color, width=w)
-            d.ellipse((x - 10, y - 10, x + 10, y + 10), fill=color)
-    return im.resize((20, 20), Image.LANCZOS)
-
-
-class _SegmentedControl:
-    """自绘分段筛选器：解决 CTkSegmentedButton 默认浅色文字在白底上难读的问题。"""
-    def __init__(self, parent, values, default: str, command, text_color, height: int = 34):
-        self.values = list(values)
-        self.command = command
-        self._default_text = text_color
-        self._value = ""
-        self.frame = ctk.CTkFrame(parent, fg_color=C_CARD, corner_radius=8,
-                                  border_width=1, border_color=C_BORDER_STRONG, height=height)
-        self.buttons = {}
-        for v in self.values:
-            b = ctk.CTkButton(
-                self.frame, text=v, width=0, height=height - 4, corner_radius=6,
-                font=T_FORM, fg_color="transparent", text_color=text_color,
-                hover_color=C_CARD_ALT, border_width=0,
-                command=lambda vv=v: self.set(vv, fire=True),
-            )
-            b.pack(side="left", padx=2, pady=2)
-            self.buttons[v] = b
-        self.set(default)
-
-    def pack(self, **kw):
-        self.frame.pack(**kw)
-
-    def grid(self, **kw):
-        self.frame.grid(**kw)
-
-    def get(self):
-        return self._value
-
-    def set(self, value, fire: bool = False):
-        if value not in self.buttons:
-            return
-        self._value = value
-        for v, b in self.buttons.items():
-            if v == value:
-                b.configure(fg_color=C_PRIMARY, text_color=C_WHITE, hover_color=C_PRIMARY_HOVER)
-            else:
-                b.configure(fg_color="transparent", text_color=self._default_text, hover_color=C_CARD_ALT)
-        if fire and self.command:
-            self.command(value)
-
-
-class _Tooltip:
-    """轻量悬停提示，用于展示被省略的长标题或字段说明。"""
-    def __init__(self, widget, text: str, delay: int = 450):
-        self.widget = widget
-        self.text = text
-        self.delay = delay
-        self.tip = None
-        self._after = None
-        widget.bind("<Enter>", self._schedule, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
-        widget.bind("<ButtonPress>", self._hide, add="+")
-
-    def _schedule(self, _event=None):
-        self._hide()
-        self._after = self.widget.after(self.delay, self._show)
-
-    def _show(self):
-        if not self.text or not self.widget.winfo_exists():
-            return
+def compute_ui_scale() -> float:
+    env = os.environ.get("BLM_UI_SCALE")
+    if env:
         try:
-            self.tip = tk.Toplevel(self.widget)
-            self.tip.wm_overrideredirect(True)
-            self.tip.wm_attributes("-topmost", True)
-            x = self.widget.winfo_rootx() + 8
-            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-            self.tip.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
-            tk.Label(
-                self.tip, text=self.text, font=F(11), justify="left",
-                background="#232936", foreground="#f2f4f8",
-                borderwidth=0, padx=10, pady=7,
-            ).pack()
-        except Exception:
-            self.tip = None
+            return max(0.85, min(1.6, float(env)))
+        except ValueError:
+            pass
+    try:
+        # 用 Tk 临时根窗口或屏幕指标获取物理分辨率（2K 屏适度放大，1080P 保持 1.0）
+        u32 = ctypes.windll.user32
+        u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        w = u32.GetSystemMetrics(0)
+        h = u32.GetSystemMetrics(1)
+        factor = min(max(max(w / 1920.0, h / 1080.0) * 0.92, 1.0), 1.24)
+        return round(factor, 3)
+    except Exception:
+        return 1.15
 
-    def _hide(self, _event=None):
-        if self._after:
-            try:
-                self.widget.after_cancel(self._after)
-            except Exception:
-                pass
-            self._after = None
-        if self.tip:
-            try:
-                self.tip.destroy()
-            except Exception:
-                pass
-            self.tip = None
+
+def now_dur(start_ts: float) -> str:
+    return fmt_dur(max(0.0, time.time() - float(start_ts or 0)))
+
+
+def short_ts(ts) -> str:
+    try:
+        return time.strftime("%m-%d %H:%M:%S", time.localtime(float(ts))) if ts else "—"
+    except (TypeError, ValueError, OSError):
+        return "—"
+
+
+class StatusDot(tk.Canvas):
+    def __init__(self, master, color, size=8, bg=None):
+        self._color = color
+        self._sz = size
+        super().__init__(master, bg=bg or uk.parent_bg(master), width=S(size + 4), height=S(size + 4),
+                         highlightthickness=0, bd=0)
+        self._draw()
+
+    def _draw(self):
+        super().configure(bg=uk.parent_bg(self.master))
+        self.delete("all")
+        w = h = S(self._sz + 4)
+        r = S(self._sz) / 2.0
+        self.create_oval(w / 2 - r, h / 2 - r, w / 2 + r, h / 2 + r, fill=self._color, outline="")
+
+    def set_color(self, color):
+        self._color = color
+        self._draw()
+
+
+class NavItem(tk.Canvas):
+    """侧栏导航项：展开态（图标+文字+可选角标）与折叠态（纯图标）。"""
+
+    def __init__(self, master, icon, label, command, collapsed=False, height=40, font_size=13):
+        self.icon_name = icon
+        self.label = label
+        self.command = command
+        self.collapsed = collapsed
+        self.font_size = font_size
+        self._active = False
+        self._hover = False
+        self._badge = ""
+        self._img_cache = {}
+        self._height_logical = height
+        super().__init__(master, bg=C("shell"), height=S(height), highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<ButtonRelease-1>", lambda e: self.command(self.label))
+        self.bind("<Configure>", lambda e: self._redraw() if e.width >= 20 else None)
+
+    def set_active(self, active: bool):
+        self._active = bool(active)
+        self._redraw()
+
+    def set_badge(self, text: str):
+        text = str(text or "")
+        if text != self._badge:
+            self._badge = text
+            self._redraw()
+
+    def _enter(self, _e):
+        self._hover = True
+        self._redraw()
+
+    def _leave(self, _e):
+        self._hover = False
+        self._redraw()
+
+    def _icon_photo(self, color, px):
+        key = (self.icon_name, color, px)
+        if key not in self._img_cache:
+            self._img_cache[key] = ImageTk.PhotoImage(icon_image(self.icon_name, color, px))
+        return self._img_cache[key]
+
+    def _redraw(self):
+        w = self.winfo_width()
+        if w < 20:
+            return
+        super().configure(bg=uk.parent_bg(self.master))
+        self.delete("all")
+        h = S(self._height_logical)
+        bg = C("active") if self._active else (C("hover") if self._hover else uk.parent_bg(self.master))
+        if self.collapsed:
+            pad = max(S(8), int((w - S(36)) / 2))
+            x1, x2 = pad, w - pad
+        else:
+            x1, x2 = S(2), w - S(2)
+        uk.draw_rr(self, None, x1, S(2), x2, h - S(2), S(9), fill=bg, outline="")
+        fg = C("text") if self._active else (C("text") if self._hover else C("text2"))
+        px = S(18)
+        im = self._icon_photo(fg, px)
+        self._cur_img = im
+        if self.collapsed:
+            self.create_image(w / 2, h / 2, image=im)
+        else:
+            self.create_image(S(22), h / 2, image=im)
+            self.create_text(S(40), h / 2, text=self.label, font=F(self.font_size, "medium" if self._active else "regular"),
+                             fill=fg, anchor="w")
+            if self._badge:
+                self.create_text(x2 - S(12), h / 2, text=self._badge, font=F(11, mono=True),
+                                 fill=C("accent") if self._active else C("text3"), anchor="e")
 
 
 class MonitorGUI:
     def __init__(self, engine, db, cfg, secret_store, paths: dict, actions: dict, start_visible: bool = True):
-        enable_high_dpi()
-        ctk.set_appearance_mode(cfg.get("theme", "System"))
-        ctk.set_default_color_theme("blue")
-
         self.engine = engine
         self.db = db
         self.cfg = cfg
@@ -258,288 +309,556 @@ class MonitorGUI:
         self.paths = paths
         self.actions = actions
 
-        self.root = ctk.CTk()
-        self.root.withdraw()  # 立即隐藏，后台模式启动绝不闪现任何窗口
-        self.root.title("B站直播监控助手 · Bili Live Monitor")
-        self.root.geometry("1180x800")
-        self.root.minsize(1040, 700)
-        self.root.configure(fg_color=C_BG)
+        enable_high_dpi()
+        n_fonts = load_private_fonts()
+        logger.info("开源字体私有加载完成（%d/5），启用无边框界面", n_fonts)
+
+        self.scale = compute_ui_scale()
+        self._is_dark_eff = False
+        self._theme_override = None
+        self.palette = dict(LIGHT_PALETTE)
+        self.root = self._make_root()
+        self.font_spec = FontSpec(self.root, self.scale)
+        uk.set_context(self.scale, self.font_spec, self.palette)
+
+        self._ui_queue = queue.Queue()
+        self._visible = False
+        self._destroyed = False
+        self._refresh_job = None
+        self._ui_queue_job = None
+        self._current_page = "监控概览"
+        self._maximized = False
+        self._sidebar_collapsed = False
+        self._restore_geom = None
+        self._settings_cat = "push"
+        self._settings_draft = dict(cfg.data)
+        self._active_set_controls = []
+        self._settings_initialised = False
+        self._history_filter_map = {}
+        self._last_anchor_sig = None
+        self._last_history_sig = None
+        self._last_push_sig = None
+        self._push_sel_id = None
+        self._avatar_img_cache = {}
+        self._avatar_jobs_inflight = set()
+        self._modals = []
+
+        self.root.configure(bg=C("border_outer"))
+        self.root.title("B站直播监控助手")
+        self.root.minsize(S(940), S(600))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
         try:
-            self.root.iconbitmap(paths.get("icon_path"))
-        except Exception:
-            pass
+            ensure_app_icon(paths.get("icon_path") or os.path.join(paths["home"], "app.ico"))
+            self.root.iconbitmap(paths.get("icon_path") or os.path.join(paths["home"], "app.ico"))
+        except Exception as e:
+            logger.debug("设置窗口图标失败: %s", e)
 
-        self._visible = False
-        self._refresh_job = None
-        self._ui_queue: "queue.Queue" = queue.Queue()
-        self._current_page = "概览"
-        self._avatar_ctk_cache = {}     # key -> CTkImage
-        self._avatar_pil_cache = {}     # key -> PIL.Image
-        self._last_anchor_sig = None
-        self._last_history_sig = None
-        self._last_push_sig = None
-        self._test_watch = {}           # nid -> deadline
-        self._history_filter_map = {}
+        self._build_shell()
+        self._apply_win32_frameless()
+        self._place_default_window()
 
-        self._init_style()
-        self._build_layout()
-        self._show_page("监控概览")
-
-        self.root.after(150, self._process_ui_queue)
+        self._ui_queue_job = self.root.after(90, self._process_ui_queue)
+        self.root.bind("<MouseWheel>", self._on_global_wheel, add="+")
         if start_visible:
+            self._visible = True
             self._show_impl()
+        else:
+            self.root.withdraw()
 
-    # ---------------- 主题与样式 ----------------
-    def _is_dark(self) -> bool:
+    # ---------------- 基础初始化与 Win32 无边框 ----------------
+    def _make_root(self):
+        r = tk.Tk()
+        r.withdraw()
+        r.overrideredirect(True)
+        return r
+
+    @property
+    def hwnd(self):
+        if not hasattr(self, "_hwnd") or not self._hwnd:
+            try:
+                u32 = ctypes.windll.user32
+                u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+                u32.GetAncestor.restype = wintypes.HWND
+                self._hwnd = int(u32.GetAncestor(self.root.winfo_id(), 2) or self.root.winfo_id())
+            except Exception:
+                self._hwnd = int(self.root.winfo_id())
+        return self._hwnd
+
+    def _apply_win32_frameless(self):
         try:
-            return ctk.get_appearance_mode().lower() == "dark"
+            u32 = ctypes.windll.user32
+            u32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+            u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+            hwnd = self.hwnd
+            GWL_EXSTYLE = -20
+            ex = u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            ex = (ex & ~0x80) | 0x40000  # 去 WS_EX_TOOLWINDOW，加 WS_EX_APPWINDOW（任务栏/Alt-Tab 正常显示）
+            u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex)
+            u32.SetWindowTextW(hwnd, "B站直播监控助手")
+            root_title = self.root.wm_title()
+            if root_title != "B站直播监控助手":
+                self.root.title("B站直播监控助手")
+
+            # 应用图标同步到任务栏与 Alt-Tab
+            icon_path = self.paths.get("icon_path") or os.path.join(paths_home(self.paths), "app.ico")
+            if os.path.exists(icon_path):
+                u32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                          ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                u32.LoadImageW.restype = wintypes.HANDLE
+                u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                for cx in (32, 16):
+                    hicon = u32.LoadImageW(None, icon_path, 1, cx, cx, 0x0010)
+                    if hicon:
+                        u32.SendMessageW(hwnd, 0x0080, 1 if cx == 32 else 0, hicon)
+
+            try:
+                import ctypes as _ct
+                dwm = _ct.windll.dwmapi
+                pref = _ct.c_int(2)  # DWMWCP_ROUND
+                dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, _ct.byref(pref), _ct.sizeof(pref))
+                dark_flag = _ct.c_int(1 if self._is_dark_eff else 0)
+                dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 20, _ct.byref(dark_flag), _ct.sizeof(dark_flag))
+            except Exception:
+                pass
+            # SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+            u32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, 0x0020 | 0x0001 | 0x0002 | 0x0040)
+        except Exception as e:
+            logger.warning("无边框 Win32 样式应用异常: %s", e)
+
+    def _primary_work_area(self):
+        try:
+            rect = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
         except Exception:
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            return 0, 0, sw, sh - 48
+
+    def _place_default_window(self):
+        l, t, r, b = self._primary_work_area()
+        max_w = max(600, int((r - l) * 0.92))
+        max_h = max(520, int((b - t) * 0.92))
+        w = min(S(1200), max_w)
+        h = min(S(780), max_h)
+        w = max(S(940), w)
+        h = max(S(600), h)
+        x = int(l + ((r - l) - w) / 2)
+        y = int(t + ((b - t) - h) / 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._restore_geom = (w, h, x, y)
+
+    # ---------------- 窗口 chrome 交互：拖拽 / 缩放 / 最小化 / 最大化 ----------------
+    def _chrome_drag_start(self, e):
+        self._drag_origin = (e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
+                             self.root.winfo_width(), self.root.winfo_height())
+
+    def _chrome_drag_move(self, e):
+        if not hasattr(self, "_drag_origin"):
+            return
+        sx, sy, wx, wy, ww, wh = self._drag_origin
+        dx, dy = e.x_root - sx, e.y_root - sy
+        if abs(dx) < 3 and abs(dy) < 3:
+            return
+        if self._maximized:
+            # 从最大化状态拖出：按指针相对比例还原窗口尺寸
+            rw, rh = (self._restore_geom[:2] if self._restore_geom else (ww, wh))
+            self._maximized = False
+            self._apply_maximize_chrome()
+            nx = e.x_root - int(rw * 0.5)
+            ny = max(0, e.y_root - S(20))
+            self.root.geometry(f"{rw}x{rh}+{nx}+{ny}")
+            self._drag_origin = (e.x_root, e.y_root, nx, ny, rw, rh)
+            return
+        self.root.geometry(f"+{int(wx + dx)}+{int(wy + dy)}")
+
+    def _minimize(self):
+        self.root.update_idletasks()
+        ctypes.windll.user32.ShowWindow(wintypes.HWND(self.hwnd), 6)  # SW_MINIMIZE
+
+    def _toggle_maximize(self):
+        self._maximized = not self._maximized
+        if self._maximized:
+            self._restore_geom = (self.root.winfo_width(), self.root.winfo_height(),
+                                  self.root.winfo_x(), self.root.winfo_y())
+        else:
+            if self._restore_geom:
+                self.root.geometry(f"{self._restore_geom[0]}x{self._restore_geom[1]}"
+                                   f"+{self._restore_geom[2]}+{self._restore_geom[3]}")
+        self._apply_maximize_chrome()
+
+    def _apply_maximize_chrome(self):
+        u32 = ctypes.windll.user32
+        hwnd = self.hwnd
+        self.root.update_idletasks()
+        if self._maximized:
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            mon = u32.MonitorFromWindow(wintypes.HWND(hwnd), 2)
+            u32.GetMonitorInfoW(wintypes.HWND(mon) and mon, ctypes.byref(mi))
+            rc = mi.rcWork
+            x, y, w, h = int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)
+            self.outer_shell.pack_configure(padx=0, pady=0)
+            u32.SetWindowPos(wintypes.HWND(hwnd), None, x, y, w, h, 0x0040)
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        else:
+            self.outer_shell.pack_configure(padx=1, pady=1)
+            if self._restore_geom:
+                w, h, x, y = self._restore_geom
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+            u32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+        self.max_btn.set_icon("restore" if self._maximized else "max")
+        self._surface_radius = 0 if self._maximized else S(16)
+        self._draw_surface_bg()
+
+    def _bind_resize_handles(self):
+        specs = [
+            ("n", "size_ns", dict(relx=0.5, y=0, relwidth=1, width=-S(12), height=5), "top"),
+            ("s", "size_ns", dict(relx=0.5, rely=1.0, y=-5, relwidth=1, width=-S(12), height=5), "bottom"),
+            ("w", "size_we", dict(x=0, rely=0.5, y=-6, width=5, relheight=1, height=-12), "left"),
+            ("e", "size_we", dict(relx=1.0, x=-5, rely=0.5, y=-6, width=5, relheight=1, height=-12), "right"),
+            ("nw", "size_nw_se", dict(x=0, y=0, width=12, height=12), None),
+            ("ne", "size_ne_sw", dict(relx=1.0, x=-12, y=0, width=12, height=12), None),
+            ("sw", "size_ne_sw", dict(x=0, rely=1.0, y=-12, width=12, height=12), None),
+            ("se", "size_nw_se", dict(relx=1.0, x=-12, rely=1.0, y=-12, width=12, height=12), None),
+        ]
+        for name, cursor, place_kw, _side in specs:
+            grip = tk.Frame(self.root, bg=C("border_outer"), cursor=cursor)
+            grip.place(**place_kw)
+            grip.lift()
+            grip.bind("<ButtonPress-1>", lambda e, n=name: self._resize_start(e, n))
+            grip.bind("<B1-Motion>", self._resize_move)
+            grip.bind("<ButtonRelease-1>", self._resize_end)
+            self._grips.append(grip)
+
+    def _resize_start(self, e, edge):
+        self._resize_state = (edge, e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
+                              self.root.winfo_width(), self.root.winfo_height())
+
+    def _resize_move(self, e):
+        if not hasattr(self, "_resize_state") or self._maximized:
+            return
+        edge, sx, sy, x0, y0, w0, h0 = self._resize_state
+        dx, dy = e.x_root - sx, e.y_root - sy
+        minw, minh = S(940), S(600)
+        x, y, w, h = x0, y0, w0, h0
+        if "e" in edge:
+            w = max(minw, w0 + dx)
+        if "s" in edge:
+            h = max(minh, h0 + dy)
+        if "w" in edge:
+            w = max(minw, w0 - dx)
+            x = x0 + (w0 - w)
+        if "n" in edge:
+            h = max(minh, h0 - dy)
+            y = y0 + (h0 - h)
+        self.root.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+
+    def _resize_end(self, _e):
+        self._resize_state = None
+
+    # ---------------- 主题与外壳构建 ----------------
+    def _effective_dark(self, mode: str | None = None) -> bool:
+        m = mode or self.cfg.get("theme", "System")
+        if m == "Dark":
+            return True
+        if m == "Light":
             return False
+        return windows_prefers_dark()
 
-    def _hex(self, pair):
-        return pair[1] if self._is_dark() else pair[0]
+    def apply_theme(self, mode: str, persist: bool = False):
+        if mode not in ("System", "Light", "Dark"):
+            mode = "System"
+        self._theme_override = mode
+        self._settings_draft["theme"] = mode
+        if persist:
+            self.cfg.save({"theme": mode})
+        self._is_dark_eff = self._effective_dark(mode)
+        self.palette = dict(DARK_PALETTE if self._is_dark_eff else LIGHT_PALETTE)
+        self._rebuild_ui()
 
-    def _init_style(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("default")
-        except Exception:
-            pass
-        dark = self._is_dark()
-        bg = self._hex(C_CARD)
-        alt = self._hex(C_CARD_ALT)
-        border = self._hex(C_BORDER)
-        fg = self._hex(C_TEXT)
-        muted = self._hex(C_MUTED)
-        sel_bg = "#1c2a42" if dark else "#eaf1ff"
-        style.configure(
-            "Treeview", background=bg, foreground=fg, fieldbackground=bg,
-            rowheight=36, borderwidth=0, relief="flat", font=T_TABLE,
-        )
-        style.configure(
-            "Treeview.Heading", background=self._hex(C_INNER), foreground=muted,
-            relief="flat", borderwidth=0, font=T_TABLE_H, padding=(10, 9),
-        )
-        style.map("Treeview", background=[("selected", sel_bg)], foreground=[("selected", fg)])
-        style.map("Treeview.Heading", background=[("active", alt)])
-        # 斑马纹与状态标签
-        for tree in (getattr(self, "hist_tree", None), getattr(self, "push_tree", None)):
-            if tree is not None:
-                tree.tag_configure("odd", background=alt)
-                tree.tag_configure("failed", foreground=self._hex(C_DANGER))
-                tree.tag_configure("success", foreground=self._hex(C_SUCCESS))
-                tree.tag_configure("live", foreground=self._hex(C_DANGER))
-        try:
-            self.root.configure(fg_color=self._hex(C_BG))
-        except Exception:
-            pass
+    def _rebuild_ui(self):
+        if self._destroyed:
+            return
+        self._snapshot_settings_controls()
+        self._preserve = {
+            "hist_date": self.hist_date_entry.get() if hasattr(self, "hist_date_entry") else "",
+            "anchor_search": self.anchor_search.get() if hasattr(self, "anchor_search") else "",
+        }
+        geom = self.root.geometry()
+        was_visible = self._visible
+        uk.set_context(self.scale, self.font_spec, self.palette)
+        uk._IMG_CACHE.clear()
+        self._avatar_img_cache.clear()
+        for m in list(getattr(self, "_modals", [])):
+            try:
+                m.close()
+            except Exception:
+                pass
+        self._modals = []
+        for ch in list(self.root.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        self._grips = []
+        self.root.configure(bg=C("border_outer"))
+        self._build_shell()
+        self._apply_win32_frameless()
+        self.root.geometry(geom)
+        self._place_pages()
+        self._show_page(self._current_page, initial=True)
+        if self._maximized:
+            self._apply_maximize_chrome()
+        if not was_visible:
+            self.root.withdraw()
 
-    def apply_theme(self, mode: str):
-        ctk.set_appearance_mode(mode)
-        self.cfg.save({"theme": mode})
-        self.root.after(150, self._on_theme_applied)
+    def _build_shell(self):
+        self._is_dark_eff = self._effective_dark(getattr(self, "_theme_override", None) or self.cfg.get("theme", "System"))
+        self.palette = dict(DARK_PALETTE if self._is_dark_eff else LIGHT_PALETTE)
+        uk.set_context(self.scale, self.font_spec, self.palette)
+        self._surface_radius = 0 if self._maximized else S(16)
+        self._grips = []
+        self._img_refs = []
 
-    def _on_theme_applied(self):
-        self._init_style()
-        self._refresh_nav_icons()
-        for seg in (getattr(self, "anchor_filter", None), getattr(self, "theme_seg", None)):
-            if seg is not None:
-                seg._default_text = self._hex(C_TEXT)
-                seg.set(seg.get())
-        self._last_anchor_sig = None
-        self._last_history_sig = None
-        self._last_push_sig = None
+        self.outer_shell = tk.Frame(self.root, bg=C("shell"), bd=0)
+        self.outer_shell.pack(fill="both", expand=True, padx=0 if self._maximized else 1,
+                              pady=0 if self._maximized else 1)
+
+        # 顶部通栏（与侧栏同浅灰底，无割裂横线）
+        self.chrome = tk.Frame(self.outer_shell, bg=C("shell"), height=S(44))
+        self.chrome.pack(fill="x", side="top")
+        self.chrome.pack_propagate(False)
+
+        left_ch = tk.Frame(self.chrome, bg=C("shell"))
+        left_ch.pack(side="left", fill="y", padx=(S(10), 0))
+        IconButton = uk.IconButton
+        self._mk_icon_btn(left_ch, "panel", self._toggle_sidebar, size=32, icon_size=16,
+                          tooltip="折叠 / 展开侧栏").pack(side="left", padx=(0, S(8)))
+
+        # 应用小标（墨黑声波小圆角方块）+ 面包屑
+        logo_cv = tk.Canvas(left_ch, bg=C("shell"), width=S(22), height=S(22), highlightthickness=0, bd=0)
+        logo_cv.pack(side="left", padx=(0, S(9)), pady=S(11))
+        im = ImageTk.PhotoImage(icon_image_logo(C("primary"), C("on_primary"), S(20)))
+        self._img_refs.append(im)
+        logo_cv.create_image(S(11), S(11), image=im)
+
+        crumb1 = tk.Label(left_ch, text="B站直播监控", font=F(12.5), bg=C("shell"), fg=C("text3"), bd=0)
+        crumb1.pack(side="left")
+        crumb_sep = tk.Label(left_ch, text="  /  ", font=F(12.5), bg=C("shell"), fg=C("border3"), bd=0)
+        crumb_sep.pack(side="left")
+        self.crumb_page = tk.Label(left_ch, text=self._current_page, font=F(12.5, "medium"),
+                                   bg=C("shell"), fg=C("text"), bd=0)
+        self.crumb_page.pack(side="left")
+
+        right_ch = tk.Frame(self.chrome, bg=C("shell"))
+        right_ch.pack(side="right", fill="y")
+        self._mk_icon_btn(right_ch, "contrast", self._toggle_theme_quick, size=44, icon_size=16,
+                          tooltip="切换浅色 / 深色", rounded=0).pack(side="left")
+        self._mk_icon_btn(right_ch, "minus", self._minimize, size=46, icon_size=16,
+                          rounded=0, height=S(44)).pack(side="left")
+        self.max_btn = self._mk_icon_btn(right_ch, "restore" if self._maximized else "max",
+                                        self._toggle_maximize, size=46, icon_size=15,
+                                        tooltip="最大化 / 还原", rounded=0)
+        self.max_btn.configure(height=S(44))
+        self.max_btn.pack(side="left")
+        close_b = uk.IconButton(right_ch, "close", self.hide_window, size=46, icon_size=15,
+                                tooltip="隐藏到托盘（监控继续运行）", color_key="text2",
+                                hover_bg="#E5484D", hover_fg="#FFFFFF", rounded=0)
+        close_b.configure(height=S(44))
+        close_b.pack(side="left")
+
+        for wgt in (self.chrome, left_ch, crumb1, crumb_sep, self.crumb_page):
+            wgt.bind("<ButtonPress-1>", self._chrome_drag_start)
+            wgt.bind("<B1-Motion>", self._chrome_drag_move)
+            wgt.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+
+        # 主体：左浅灰侧栏 + 右侧圆角白画布
+        body_wrap = tk.Frame(self.outer_shell, bg=C("shell"))
+        body_wrap.pack(fill="both", expand=True)
+        self.body_wrap = body_wrap
+
+        self.sidebar = tk.Frame(body_wrap, bg=C("shell"))
+        self.sidebar.pack(side="left", fill="y")
+
+        main_wrap = tk.Frame(body_wrap, bg=C("shell"))
+        main_wrap.pack(side="left", fill="both", expand=True)
+        self.main_wrap = main_wrap
+
+        self.surface_canvas = tk.Canvas(main_wrap, bg=C("shell"), highlightthickness=0, bd=0)
+        self.surface_canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self.surface_canvas.bind("<Configure>", lambda e: self._draw_surface_bg())
+
+        self.page_host = tk.Frame(main_wrap, bg=C("surface"))
+        self.page_host.place(x=0, y=S(16), relwidth=1, relheight=1, height=-S(16))
+        self.page_host.lift(self.surface_canvas)
+
+        self._build_sidebar_content()
+
+        # 页面内通用顶栏（标题 + 副标题 + 右侧操作）
+        self.page_header = tk.Frame(self.page_host, bg=C("surface"), height=S(78))
+        self.page_header.pack(fill="x")
+        self.page_header.pack_propagate(False)
+        ph_left = tk.Frame(self.page_header, bg=C("surface"))
+        ph_left.pack(side="left", fill="y", padx=(S(28), 0), pady=(S(15), S(12)))
+        self.page_title_lbl = tk.Label(ph_left, text=self._current_page, font=F(21, "medium"),
+                                       bg=C("surface"), fg=C("text"), anchor="w", bd=0)
+        self.page_title_lbl.pack(anchor="w")
+        self.page_sub_lbl = tk.Label(ph_left, text=PAGE_SUBTITLES.get(self._current_page, ""),
+                                     font=F(12), bg=C("surface"), fg=C("text3"), anchor="w", bd=0)
+        self.page_sub_lbl.pack(anchor="w", pady=(S(3), 0))
+
+        ph_right = tk.Frame(self.page_header, bg=C("surface"))
+        ph_right.pack(side="right", padx=(0, S(28)), pady=S(22))
+        self.top_pause_btn = uk.Button(ph_right, text="暂停监控", kind="secondary",
+                                       width=98, height=34, font_size=12.5, command=self._toggle_pause)
+        self.top_pause_btn.pack(side="left", padx=(0, S(8)))
+        self.top_check_btn = uk.Button(ph_right, text="立即检测", kind="primary", icon="refresh",
+                                       width=112, height=34, font_size=12.5, command=self._check_now)
+        self.top_check_btn.pack(side="left")
+
+        tk.Frame(self.page_host, bg=C("border1"), height=1).pack(fill="x")
+        self.page_container = tk.Frame(self.page_host, bg=C("surface"))
+        self.page_container.pack(fill="both", expand=True)
+        self.page_container.grid_rowconfigure(0, weight=1)
+        self.page_container.grid_columnconfigure(0, weight=1)
+
+        self.pages = {
+            "监控概览": self._build_overview_page(),
+            "主播管理": self._build_anchors_page(),
+            "直播历史": self._build_history_page(),
+            "推送记录": self._build_pushes_page(),
+            "程序设置": self._build_settings_page(),
+        }
+        self._place_pages()
+        self._bind_resize_handles()
+        self._show_page(self._current_page, initial=True)
+
+    def _mk_icon_btn(self, master, icon, cmd, size=30, icon_size=15, tooltip=None, rounded=8, height=None):
+        btn = uk.IconButton(master, icon, cmd, size=size, icon_size=icon_size, tooltip=tooltip,
+                            color_key="text2", rounded=rounded)
+        if height is not None:
+            btn.configure(height=height)
+        return btn
+
+    def _draw_surface_bg(self):
+        c = self.surface_canvas
+        c.delete("all")
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 10 or h < 10:
+            return
+        r = float(min(self._surface_radius, w / 2, h / 2))
+        pts = []
+        if r > 1:
+            # 左上角四分之一圆弧：从 (0, r) 到 (r, 0)
+            for i in range(13):
+                ang = math.pi + (math.pi / 2.0) * (i / 12.0)
+                pts.extend([r + r * math.cos(ang), r + r * math.sin(ang)])
+            pts.extend([w, 0, w, h, 0, h])
+        else:
+            pts = [0, 0, w, 0, w, h, 0, h]
+        c.create_polygon(*pts, fill=C("surface"), outline="", smooth=False)
+
+    def _build_sidebar_content(self):
+        for w in list(self.sidebar.winfo_children()):
+            w.destroy()
+        self.nav_buttons = {}
+        nav_box = tk.Frame(self.sidebar, bg=C("shell"))
+        nav_box.pack(fill="x", padx=S(10 if not self._sidebar_collapsed else 6), pady=(S(4), S(8)))
+        nav_box.pack_forget()
+
+        inner = tk.Frame(self.sidebar, bg=C("shell"))
+        inner.pack(fill="x", padx=S(10 if not self._sidebar_collapsed else 6), pady=(S(6), 0))
+        self._nav_inner = inner
+        for label, icon in PAGES:
+            item = NavItem(inner, icon, label, self._show_page, collapsed=self._sidebar_collapsed,
+                           height=40, font_size=13)
+            item.pack(fill="x", pady=S(2))
+            self.nav_buttons[label] = item
+
+        # 侧栏底部：运行状态与目录入口
+        bottom = tk.Frame(self.sidebar, bg=C("shell"))
+        bottom.pack(side="bottom", fill="x", padx=S(10 if not self._sidebar_collapsed else 6), pady=S(12))
+        self.side_bottom = bottom
+        if not self._sidebar_collapsed:
+            stat = tk.Frame(bottom, bg=C("surface"), highlightthickness=1,
+                            highlightbackground=C("border2"), bd=0)
+            stat.pack(fill="x", pady=(0, S(8)))
+            top_l = tk.Frame(stat, bg=C("surface"))
+            top_l.pack(fill="x", padx=S(12), pady=(S(10), S(2)))
+            self.side_dot = StatusDot(top_l, C("green_dot"), size=8, bg=C("surface"))
+            self.side_dot.pack(side="left", padx=(0, S(6)))
+            self.side_status_lbl = tk.Label(top_l, text="监控正常", font=F(12, "medium"),
+                                            bg=C("surface"), fg=C("text"), anchor="w")
+            self.side_status_lbl.pack(side="left")
+            self.side_status_sub = tk.Label(stat, text="", font=F(11.5), bg=C("surface"),
+                                            fg=C("text3"), anchor="w", justify="left")
+            self.side_status_sub.pack(anchor="w", padx=S(12), pady=(0, S(10)))
+        else:
+            self.side_dot = StatusDot(bottom, C("green_dot"), size=9, bg=C("shell"))
+            self.side_dot.pack(pady=S(6))
+            self.side_status_lbl = None
+            self.side_status_sub = None
+        uk.Button(bottom, text="" if self._sidebar_collapsed else "打开数据目录", icon="folder",
+                  kind="ghost", height=30, font_size=11.5,
+                  command=self._open_config_dir).pack(fill="x")
+        self._apply_sidebar_width()
+
+    def _toggle_sidebar(self):
+        self._sidebar_collapsed = not self._sidebar_collapsed
+        self._build_sidebar_content()
+        self._refresh_nav()
+
+    def _apply_sidebar_width(self):
+        self.sidebar.configure(width=S(64 if self._sidebar_collapsed else 228))
+        self.sidebar.pack_propagate(False)
+
+    def _place_pages(self):
+        for k, f in self.pages.items():
+            f.grid(row=0, column=0, sticky="nsew")
+
+    def _show_page(self, key: str, initial: bool = False):
+        if key not in self.pages:
+            return
+        self._current_page = key
+        self.pages[key].tkraise()
+        self.crumb_page.configure(text=key)
+        self.page_title_lbl.configure(text=key)
+        self.page_sub_lbl.configure(text=PAGE_SUBTITLES.get(key, ""))
+        self._refresh_nav()
         self.refresh_current_page(force=True)
 
-    # ---------------- 框架布局 ----------------
-    def _build_layout(self):
-        self.root.grid_columnconfigure(1, weight=1)
-        self.root.grid_rowconfigure(0, weight=1)
-
-        # 左侧导航栏（冷静白/深灰表面 + 1px 分隔线）
-        self.sidebar = ctk.CTkFrame(self.root, fg_color=C_SIDEBAR, corner_radius=0, width=212)
-        self.sidebar.grid(row=0, column=0, sticky="nsw")
-        self.sidebar.grid_propagate(False)
-        self.sidebar.grid_rowconfigure(2, weight=1)
-        self.sidebar.grid_columnconfigure(0, weight=1)
-        ctk.CTkFrame(self.sidebar, fg_color=C_BORDER, corner_radius=0, width=1).grid(
-            row=0, column=1, rowspan=4, sticky="nse"
-        )
-
-        brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.grid(row=0, column=0, sticky="ew", padx=16, pady=(22, 16))
-        logo_pil = draw_tv_on_bg((37, 99, 235, 255), (255, 255, 255, 255), 96).resize((34, 34), Image.LANCZOS)
-        self._brand_logo = ctk.CTkImage(light_image=logo_pil, dark_image=logo_pil, size=(34, 34))
-        ctk.CTkLabel(brand, image=self._brand_logo, text="").pack(side="left")
-        btxt = ctk.CTkFrame(brand, fg_color="transparent")
-        btxt.pack(side="left", padx=(10, 0))
-        ctk.CTkLabel(btxt, text="B站直播监控", font=F(14, True), text_color=C_TEXT).pack(anchor="w")
-        ctk.CTkLabel(btxt, text="Bili Live Monitor", font=T_TINY, text_color=C_MUTED).pack(anchor="w", pady=(1, 0))
-        self._divider(self.sidebar).grid(row=1, column=0, sticky="ew", padx=16)
-
-        # 导航区
-        nav = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        nav.grid(row=2, column=0, sticky="new", padx=10, pady=(12, 8))
-        nav.grid_columnconfigure(0, weight=1)
-        self.nav_buttons = {}
-        self._nav_icons = {}
-        for label, kind in PAGES:
-            normal = ctk.CTkImage(
-                light_image=_nav_icon_pil(kind, self._hex(C_MUTED)),
-                dark_image=_nav_icon_pil(kind, self._hex(C_MUTED)), size=(20, 20),
-            )
-            active = ctk.CTkImage(
-                light_image=_nav_icon_pil(kind, self._hex(C_NAV_ACTIVE_TEXT)),
-                dark_image=_nav_icon_pil(kind, self._hex(C_NAV_ACTIVE_TEXT)), size=(20, 20),
-            )
-            self._nav_icons[label] = (normal, active)
-            b = ctk.CTkButton(
-                nav, text=label, image=normal, compound="left", anchor="w",
-                height=38, corner_radius=8, font=T_FORM,
-                fg_color="transparent", text_color=C_TEXT, hover_color=C_CARD_ALT,
-                command=lambda k=label: self._show_page(k),
-            )
-            b.pack(fill="x", padx=0, pady=2)
-            self.nav_buttons[label] = b
-
-        # 底部状态卡与配置入口
-        bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom.grid(row=3, column=0, sticky="sew", padx=12, pady=14)
-        self.side_status_card = ctk.CTkFrame(bottom, fg_color=C_INNER, corner_radius=10,
-                                             border_width=1, border_color=C_BORDER)
-        self.side_status_card.pack(fill="x", pady=(0, 8))
-        self.side_status_label = ctk.CTkLabel(self.side_status_card, text="● 监控正常", font=F(12, True),
-                                              text_color=C_SUCCESS, anchor="w")
-        self.side_status_label.pack(anchor="w", padx=12, pady=(10, 3))
-        self.side_status_sub = ctk.CTkLabel(self.side_status_card, text="", font=T_TINY,
-                                            text_color=C_MUTED, anchor="w", justify="left")
-        self.side_status_sub.pack(anchor="w", padx=12, pady=(0, 10))
-        ctk.CTkButton(bottom, text="打开配置文件夹", height=30, font=T_TINY, fg_color="transparent",
-                      text_color=C_MUTED, hover_color=C_CARD_ALT, border_width=1, border_color=C_BORDER,
-                      command=self._open_config_dir).pack(fill="x")
-
-        # 右侧主区域：固定顶栏 + 内容区
-        right = ctk.CTkFrame(self.root, fg_color=C_BG, corner_radius=0)
-        right.grid(row=0, column=1, sticky="nsew")
-        right.grid_columnconfigure(0, weight=1)
-        right.grid_rowconfigure(1, weight=1)
-
-        self.topbar = ctk.CTkFrame(right, fg_color=C_BG, corner_radius=0, height=76)
-        self.topbar.grid(row=0, column=0, sticky="ew")
-        self.topbar.grid_columnconfigure(0, weight=1)
-        head = ctk.CTkFrame(self.topbar, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="w", padx=28, pady=(16, 14))
-        self.page_title_lbl = ctk.CTkLabel(head, text="监控概览", font=T_PAGE, text_color=C_TEXT, anchor="w")
-        self.page_title_lbl.pack(anchor="w")
-        self.top_hint_lbl = ctk.CTkLabel(head, text="", font=T_SUB, text_color=C_MUTED, anchor="w")
-        self.top_hint_lbl.pack(anchor="w", pady=(3, 0))
-
-        top_actions = ctk.CTkFrame(self.topbar, fg_color="transparent")
-        top_actions.grid(row=0, column=1, sticky="e", padx=28)
-        self.top_pause_btn = ctk.CTkButton(top_actions, text="暂停监控", width=96, height=34,
-                                           font=T_FORM, fg_color=C_CARD, text_color=C_TEXT,
-                                           hover_color=C_CARD_ALT, border_width=1, border_color=C_BORDER_STRONG,
-                                           corner_radius=8, command=self._toggle_pause)
-        self.top_pause_btn.pack(side="left", padx=(0, 10))
-        ctk.CTkButton(top_actions, text="立即检测", width=96, height=34, font=F(12, True),
-                      fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, text_color=C_WHITE,
-                      corner_radius=8, command=self._check_now).pack(side="left")
-        self._divider(right).grid(row=0, column=0, sticky="sew")
-
-        self.container = ctk.CTkFrame(right, fg_color="transparent", corner_radius=0)
-        self.container.grid(row=1, column=0, sticky="nsew", padx=28, pady=(18, 20))
-        self.container.grid_columnconfigure(0, weight=1)
-        self.container.grid_rowconfigure(0, weight=1)
-
-        self.pages = {}
-        self.pages["监控概览"] = self._build_overview_page()
-        self.pages["主播管理"] = self._build_anchors_page()
-        self.pages["直播历史"] = self._build_history_page()
-        self.pages["推送记录"] = self._build_pushes_page()
-        self.pages["程序设置"] = self._build_settings_page()
-
-    # ---------------- 通用小部件 ----------------
-    def _divider(self, parent):
-        return ctk.CTkFrame(parent, fg_color=C_BORDER, corner_radius=0, height=1)
-
-    def _card(self, parent, **pack_kw):
-        f = ctk.CTkFrame(parent, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER)
-        if pack_kw:
-            f.pack(**pack_kw)
-        return f
-
-    def _section_card(self, parent, title: str, desc: str = ""):
-        """带标题与说明的标准分组卡片。"""
-        c = self._card(parent)
-        c.grid_columnconfigure(0, weight=1)
-        head = ctk.CTkFrame(c, fg_color="transparent")
-        head.pack(fill="x", padx=20, pady=(16, 12))
-        ctk.CTkLabel(head, text=title, font=T_SECTION, text_color=C_TEXT, anchor="w").pack(anchor="w")
-        if desc:
-            ctk.CTkLabel(head, text=desc, font=T_MUTED, text_color=C_MUTED, anchor="w").pack(anchor="w", pady=(3, 0))
-        self._divider(c).pack(fill="x", padx=20)
-        return c
-
-    def _setting_row(self, parent, title: str, desc: str, control_fn, last: bool = False):
-        """Fluent 2 风格设置行：左侧标题+说明，右侧控件。"""
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=20)
-        left = ctk.CTkFrame(row, fg_color="transparent")
-        left.pack(side="left", fill="both", expand=True, pady=12)
-        ctk.CTkLabel(left, text=title, font=T_FORM, text_color=C_TEXT, anchor="w").pack(anchor="w")
-        if desc:
-            ctk.CTkLabel(left, text=desc, font=T_MUTED, text_color=C_MUTED, anchor="w",
-                         wraplength=460, justify="left").pack(anchor="w", pady=(2, 0))
-        right = ctk.CTkFrame(row, fg_color="transparent")
-        right.pack(side="right", padx=(16, 0))
-        control_fn(right)
-        if not last:
-            self._divider(parent).pack(fill="x", padx=20)
-
-    def _btn(self, parent, text, cmd, primary=False, width=None, height=34, secondary=False):
-        if primary:
-            fg, hover, tc = C_PRIMARY, C_PRIMARY_HOVER, C_WHITE
-        elif secondary:
-            fg, hover, tc = C_CARD, C_CARD_ALT, C_TEXT
-        else:
-            fg, hover, tc = C_CARD_ALT, C_BORDER, C_TEXT
-        return ctk.CTkButton(
-            parent, text=text, command=cmd, width=width or 0, height=height, corner_radius=8,
-            font=F(12, primary), fg_color=fg, hover_color=hover, text_color=tc,
-            border_width=1 if secondary else 0, border_color=C_BORDER_STRONG if secondary else fg,
-        )
-
-    def _empty_state(self, parent, title: str, subtitle: str):
-        holder = ctk.CTkFrame(parent, fg_color="transparent")
-        ctk.CTkLabel(holder, text=title, font=F(14, True), text_color=C_TEXT).pack()
-        ctk.CTkLabel(holder, text=subtitle, font=T_MUTED, text_color=C_MUTED,
-                     justify="center").pack(pady=(6, 0))
-        return holder
-
-    def _fit_tree_columns(self, tree, minimums, weights):
-        """按当前可用宽度动态分配列宽；仅在目标宽度变化时更新，避免 Configure 反馈循环。"""
-        state = {"last": None}
-
-        def _layout(_event=None):
-            avail = tree.winfo_width() - 22
-            if avail < 480:
-                return
-            n = len(minimums)
-            base = sum(minimums)
-            if avail <= base:
-                widths = list(minimums)
+    def _refresh_nav(self):
+        ov = self.engine.get_overview()
+        for k, item in self.nav_buttons.items():
+            item.set_active(k == self._current_page)
+            if k == "主播管理":
+                item.set_badge(str(ov.get("live_count") or "") if ov.get("live_count") else "")
+            elif k == "推送记录":
+                fc = int(ov.get("failed_push_count") or 0)
+                item.set_badge(str(fc) if fc else "")
             else:
-                extra = avail - base
-                ws = sum(weights)
-                widths = [minimums[i] + int(extra * weights[i] / ws) for i in range(n)]
-            if widths == state["last"]:
-                return
-            state["last"] = widths
-            for col, w in zip(tree["columns"], widths):
-                tree.column(col, width=w, stretch=False)
-        tree.bind("<Configure>", _layout)
-        tree.after(80, _layout)
+                item.set_badge("")
+
+    def _toggle_theme_quick(self):
+        new_mode = "Light" if self._is_dark_eff else "Dark"
+        self._settings_draft["theme"] = new_mode
+        self.cfg.save({"theme": new_mode})
+        self.apply_theme(new_mode)
+
+    # ---------------- 生命周期与刷新队列 ----------------
+    def post_ui(self, fn):
+        self._ui_queue.put(("fn", fn))
 
     def _run_async(self, fn, on_done=None):
         def _wrap():
@@ -551,82 +870,85 @@ class MonitorGUI:
                 self._ui_queue.put(("done", on_done, None, str(e)))
         threading.Thread(target=_wrap, daemon=True).start()
 
-    def post_ui(self, fn):
-        """供 IPC/托盘/后台线程安全投递 UI 操作到主线程执行（避免跨线程 root.after 偶发丢事件）。"""
-        self._ui_queue.put(("fn", fn))
-
     def _process_ui_queue(self):
+        if self._destroyed:
+            return
         try:
             while True:
                 item = self._ui_queue.get_nowait()
-                if item[0] == "fn":
-                    try:
+                try:
+                    if item[0] == "fn":
                         item[1]()
-                    except Exception as e:
-                        logger.exception("UI 队列任务异常: %s", e)
-                elif item[0] == "done":
-                    _, cb, res, err = item
-                    if cb:
-                        try:
+                    elif item[0] == "done":
+                        _, cb, res, err = item
+                        if cb:
                             cb(res, err)
-                        except Exception as e:
-                            logger.exception("UI 回调异常: %s", e)
+                except Exception as e:
+                    logger.exception("UI 队列任务异常: %s", e)
         except queue.Empty:
             pass
         try:
-            self.root.after(150, self._process_ui_queue)
+            self._ui_queue_job = self.root.after(100, self._process_ui_queue)
         except Exception:
             pass
-
-    # ---------------- 页面切换与显隐 ----------------
-    def _refresh_nav_icons(self):
-        for label, btn in self.nav_buttons.items():
-            pair = self._nav_icons.get(label)
-            if not pair:
-                continue
-            kind = PAGE_ICONS.get(label, "overview")
-            normal, active = pair
-            muted_icon = _nav_icon_pil(kind, self._hex(C_MUTED))
-            active_icon = _nav_icon_pil(kind, self._hex(C_NAV_ACTIVE_TEXT))
-            normal.configure(light_image=muted_icon, dark_image=muted_icon)
-            active.configure(light_image=active_icon, dark_image=active_icon)
-            btn.configure(image=active if label == self._current_page else normal)
-
-    def _show_page(self, key: str):
-        self._current_page = key
-        for k, f in self.pages.items():
-            if k == key:
-                f.grid(row=0, column=0, sticky="nsew")
-            else:
-                f.grid_forget()
-        for k, b in self.nav_buttons.items():
-            pair = self._nav_icons.get(k)
-            if k == key:
-                b.configure(fg_color=C_NAV_ACTIVE_BG, text_color=C_NAV_ACTIVE_TEXT,
-                            hover_color=C_NAV_ACTIVE_BG, image=pair[1] if pair else None)
-            else:
-                b.configure(fg_color="transparent", text_color=self._hex(C_TEXT),
-                            hover_color=self._hex(C_CARD_ALT), image=pair[0] if pair else None)
-        self.page_title_lbl.configure(text=key)
-        self.top_hint_lbl.configure(text=PAGE_SUBTITLES.get(key, ""))
-        self.refresh_current_page(force=True)
 
     def show_window(self):
         self.post_ui(self._show_impl)
 
     def _show_impl(self):
         try:
+            u32 = ctypes.windll.user32
+            u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
             self.root.deiconify()
-            self.root.lift()
-            self.root.attributes("-topmost", True)
-            self.root.after(200, lambda: self.root.attributes("-topmost", False))
-            self.root.focus_force()
-            if not self._visible:
-                self._visible = True
-                self.refresh_current_page(force=True)
-                self._schedule_refresh()
+            self.root.overrideredirect(True)
+            self._apply_win32_frameless()
+            if u32.IsIconic(wintypes.HWND(self.hwnd)):
+                u32.ShowWindow(wintypes.HWND(self.hwnd), 9)  # SW_RESTORE
+            self.root.update_idletasks()
+            self._bring_to_front_win32()
+            self.root.after(180, lambda: (not self._destroyed and self._visible) and self._bring_to_front_win32())
+            self._visible = True
+            self.refresh_current_page(force=True)
+            self._schedule_refresh()
         except Exception as e:
             logger.warning("唤醒窗口异常: %s", e)
+
+    def _bring_to_front_win32(self):
+        """可靠把窗口带到前台：短暂置顶压过其它置顶窗，激活输入焦点后回到普通窗口栈顶（不常驻置顶）。"""
+        try:
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            u32.GetForegroundWindow.restype = wintypes.HWND
+            u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+            u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u32.BringWindowToTop.argtypes = [wintypes.HWND]
+            u32.SetActiveWindow.argtypes = [wintypes.HWND]
+            u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            self.root.lift()
+            hwnd = wintypes.HWND(self.hwnd)
+            flags = 0x0001 | 0x0002 | 0x0040  # SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            u32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, flags)  # HWND_TOPMOST
+
+            fg = u32.GetForegroundWindow()
+            cur_tid = k32.GetCurrentThreadId()
+            fg_tid = u32.GetWindowThreadProcessId(fg, None)
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+            try:
+                u32.BringWindowToTop(hwnd)
+                u32.SetForegroundWindow(hwnd)
+                u32.SetActiveWindow(hwnd)
+            finally:
+                if attached:
+                    u32.AttachThreadInput(cur_tid, fg_tid, False)
+            self.root.attributes("-topmost", False)
+            # HWND_NOTOPMOST (-2)：取消置顶并放到非置顶窗口列表最前端
+            u32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, flags)
+        except Exception:
+            pass
 
     def hide_window(self):
         self.post_ui(self._hide_impl)
@@ -639,6 +961,13 @@ class MonitorGUI:
             except Exception:
                 pass
             self._refresh_job = None
+        # 关闭所有子弹窗（下拉、模态、提示浮层），避免残留孤立窗口
+        for w in list(self.root.winfo_children()):
+            try:
+                if isinstance(w, tk.Toplevel):
+                    w.destroy()
+            except Exception:
+                pass
         try:
             self.root.withdraw()
         except Exception:
@@ -648,11 +977,15 @@ class MonitorGUI:
         return bool(self._visible)
 
     def destroy(self):
-        try:
-            if self._refresh_job is not None:
-                self.root.after_cancel(self._refresh_job)
-        except Exception:
-            pass
+        self._destroyed = True
+        for jid in (self._refresh_job, self._ui_queue_job):
+            if jid is not None:
+                try:
+                    self.root.after_cancel(jid)
+                except Exception:
+                    pass
+        self._refresh_job = None
+        self._ui_queue_job = None
         try:
             self.root.destroy()
         except Exception:
@@ -662,13 +995,13 @@ class MonitorGUI:
         self.root.mainloop()
 
     def _schedule_refresh(self):
-        if not self._visible:
+        if not self._visible or self._destroyed:
             return
-        self._refresh_job = self.root.after(1000, self._tick_refresh)
+        self._refresh_job = self.root.after(1100, self._tick_refresh)
 
     def _tick_refresh(self):
         self._refresh_job = None
-        if not self._visible:
+        if not self._visible or self._destroyed:
             return
         try:
             self.refresh_current_page(force=False)
@@ -676,8 +1009,23 @@ class MonitorGUI:
             logger.debug("界面刷新异常: %s", e)
         self._schedule_refresh()
 
-    # ---------------- 各页面刷新入口 ----------------
     def refresh_current_page(self, force: bool = False):
+        if self._destroyed:
+            return
+        self._refresh_nav()
+        ov = self.engine.get_overview()
+        hc = {"ok": "green_dot", "warning": "amber_dot", "critical": "red_dot", "paused": "gray_dot"}.get(ov["health"], "green_dot")
+        if getattr(self, "side_dot", None) is not None and self.side_dot.winfo_exists():
+            self.side_dot.set_color(C(hc))
+        if getattr(self, "side_status_lbl", None) is not None and self.side_status_lbl.winfo_exists():
+            self.side_status_lbl.configure(text=ov["health_label"])
+            last_ok = ov.get("last_success_check") or 0
+            t_ok = time.strftime("%H:%M:%S", time.localtime(last_ok)) if last_ok else "—"
+            self.side_status_sub.configure(
+                text=f"监控 {ov['anchor_count']} 位 · 在播 {ov['live_count']}\n上次检测 {t_ok}"
+            )
+        self.top_pause_btn.set(text="恢复监控" if ov["paused"] else "暂停监控")
+
         if self._current_page == "监控概览":
             self._refresh_overview(force)
         elif self._current_page == "主播管理":
@@ -688,264 +1036,406 @@ class MonitorGUI:
             self._refresh_pushes(force)
         elif self._current_page == "程序设置":
             self._refresh_settings_meta(force)
-        self._refresh_sidebar()
 
-    def _refresh_sidebar(self):
-        ov = self.engine.get_overview()
-        colors = {"ok": "#16a34a", "warning": "#d97706", "critical": "#dc2626", "paused": "#667085"}
-        c = colors.get(ov["health"], "#16a34a")
-        self.side_status_label.configure(text=f"● {ov['health_label']}", text_color=c)
-        last_ok = ov.get("last_success_check") or 0
-        self.side_status_sub.configure(
-            text=f"监控 {ov['anchor_count']} · 在播 {ov['live_count']}\n最近检测 {time.strftime('%H:%M:%S', time.localtime(last_ok)) if last_ok else '-'}"
-        )
-        self.top_pause_btn.configure(text="恢复监控" if ov["paused"] else "暂停监控")
+    def _on_global_wheel(self, e):
+        try:
+            target = self.root.winfo_containing(e.x_root, e.y_root)
+        except Exception:
+            return None
+        candidates = []
+        if self._current_page == "直播历史":
+            candidates.append(self.hist_table.scroll)
+        elif self._current_page == "推送记录":
+            candidates.append(self.push_table.scroll)
+        elif self._current_page == "主播管理":
+            candidates.append(self.anchor_scroll)
+        elif self._current_page == "监控概览":
+            candidates.append(self.ov_scroll)
+        elif self._current_page == "程序设置" and hasattr(self, "settings_scroll"):
+            candidates.append(self.settings_scroll)
 
-    # ---------------- 1. 监控概览 ----------------
+        def under(w, container):
+            cur = w
+            while cur is not None:
+                if cur == container:
+                    return True
+                if cur == self.root:
+                    break
+                cur = getattr(cur, "master", None)
+            return False
+
+        def try_scroll(sc):
+            if not (sc.winfo_exists() and sc.winfo_ismapped()):
+                return False
+            if sc.wheel(e.delta):
+                return True
+            # 表格分页页：本页内部无需滚动或已滚到上/下边界时，滚轮直接翻页
+            for tbl in (getattr(self, "hist_table", None), getattr(self, "push_table", None)):
+                if tbl is not None and tbl.winfo_exists() and getattr(tbl, "scroll", None) is sc:
+                    y0, y1 = sc.canvas.yview()
+                    can_next = (tbl.page + 1) * tbl.page_size < len(tbl.rows)
+                    can_prev = tbl.page > 0
+                    if e.delta < 0 and can_next and y1 >= 0.995:
+                        tbl._next_page()
+                        return True
+                    if e.delta > 0 and can_prev and y0 <= 0.005:
+                        tbl._prev_page()
+                        return True
+            return False
+
+        for sc in candidates:
+            if sc.winfo_exists() and under(target, sc.canvas):
+                return "break" if try_scroll(sc) else None
+        for sc in candidates:
+            if sc.winfo_exists() and under(target, sc):
+                return "break" if try_scroll(sc) else None
+        for sc in candidates:
+            if try_scroll(sc):
+                return "break"
+        return None
+
+    # ---------------- 通用小部件构建辅助 ----------------
+    def _sec_head(self, parent, title: str, desc: str = ""):
+        box = tk.Frame(parent, bg=C("surface"))
+        box.pack(fill="x", pady=(0, S(10)))
+        tk.Label(box, text=title, font=F(14, "medium"), bg=C("surface"), fg=C("text"), anchor="w").pack(fill="x")
+        if desc:
+            tk.Label(box, text=desc, font=F(12), bg=C("surface"), fg=C("text3"), anchor="w",
+                     wraplength=S(760), justify="left").pack(fill="x", pady=(S(4), 0))
+        return box
+
+    def _setting_row(self, parent, title: str, desc: str, builder, last=False):
+        row = tk.Frame(parent, bg=C("surface"))
+        row.pack(fill="x")
+        left = tk.Frame(row, bg=C("surface"))
+        left.pack(side="left", fill="both", expand=True, pady=S(12))
+        tk.Label(left, text=title, font=F(13, "medium"), bg=C("surface"), fg=C("text"),
+                 anchor="w", justify="left").pack(anchor="w")
+        if desc:
+            tk.Label(left, text=desc, font=F(11.5), bg=C("surface"), fg=C("text3"),
+                     anchor="w", justify="left", wraplength=S(480)).pack(anchor="w", pady=(S(3), 0))
+        right = tk.Frame(row, bg=C("surface"))
+        right.pack(side="right", padx=(S(18), 0), pady=S(12))
+        builder(right)
+        if not last:
+            tk.Frame(parent, bg=C("border1"), height=1).pack(fill="x")
+        return row
+
+    def _info_modal(self, title: str, text: str, width=480):
+        m = uk.Modal(self, title, width=width, height=max(250, min(460, 190 + len(text) * 4)))
+        self._modals.append(m)
+        tk.Label(m.body, text=text, font=F(12.5), bg=C("surface"), fg=C("text2"),
+                 wraplength=S(width - 64), justify="left", anchor="nw").pack(fill="both", expand=True,
+                                                                          padx=S(24), pady=S(20))
+        uk.Button(m.footer, text="知道了", kind="primary", width=88, height=32,
+                  command=lambda: self._close_modal(m)).pack(side="right", padx=S(20), pady=S(13))
+        return m
+
+    def _confirm_modal(self, title: str, text: str, on_ok, width=440):
+        m = uk.Modal(self, title, width=width, height=250)
+        self._modals.append(m)
+        tk.Label(m.body, text=text, font=F(12.5), bg=C("surface"), fg=C("text2"),
+                 wraplength=S(width - 64), justify="left", anchor="nw").pack(fill="both", expand=True,
+                                                                          padx=S(24), pady=S(20))
+
+        def ok():
+            self._close_modal(m)
+            on_ok()
+        uk.Button(m.footer, text="取消", kind="secondary", width=84, height=32,
+                  command=lambda: self._close_modal(m)).pack(side="right", padx=(0, S(20)), pady=S(13))
+        uk.Button(m.footer, text="确认删除" if "删除" in title else "确定", kind="primary", width=96, height=32,
+                  command=ok).pack(side="right", padx=(0, S(8)), pady=S(13))
+        return m
+
+    def _close_modal(self, m):
+        m.close()
+        if m in self._modals:
+            self._modals.remove(m)
+
+    # ==================== 1. 监控概览 ====================
     def _build_overview_page(self):
-        f = ctk.CTkScrollableFrame(self.container, fg_color="transparent", corner_radius=0,
-                                   scrollbar_button_color=C_BORDER, scrollbar_button_hover_color=C_BORDER_STRONG)
-        f.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="kpi")
+        outer = tk.Frame(self.page_container, bg=C("surface"))
+        self.ov_scroll = uk.SmoothScroll(outer, bg=C("surface"))
+        self.ov_scroll.pack(fill="both", expand=True, padx=(S(28), S(22)), pady=(S(20), S(18)))
+        f = self.ov_scroll.inner
 
-        self.ov_cards = {}
+        # 状态横幅：无卡片框，大字号状态 + 小圆点 + 右侧直播中摘要
+        banner = tk.Frame(f, bg=C("surface"))
+        banner.pack(fill="x", pady=(S(2), S(20)))
+        b_left = tk.Frame(banner, bg=C("surface"))
+        b_left.pack(side="left")
+        br = tk.Frame(b_left, bg=C("surface"))
+        br.pack(anchor="w")
+        self.ov_big_dot = StatusDot(br, C("green_dot"), size=12, bg=C("surface"))
+        self.ov_big_dot.pack(side="left", padx=(0, S(12)), pady=(S(6), 0))
+        self.ov_status_lbl = tk.Label(br, text="监控正常", font=F(26, "medium"), bg=C("surface"),
+                                      fg=C("text"), anchor="w")
+        self.ov_status_lbl.pack(side="left")
+        self.ov_status_sub = tk.Label(b_left, text="", font=F(12.5), bg=C("surface"), fg=C("text3"), anchor="w")
+        self.ov_status_sub.pack(anchor="w", pady=(S(8), 0), padx=(S(2), 0))
+
+        self.ov_live_pill = tk.Frame(banner, bg=C("subtle"), bd=0)
+        self.ov_live_pill.pack(side="right", pady=S(10))
+        self.ov_live_pill_lbl = tk.Label(self.ov_live_pill, text="当前无人在播", font=F(12, "medium"),
+                                         bg=C("subtle"), fg=C("text2"), padx=S(14), pady=S(8))
+        self.ov_live_pill_lbl.pack()
+
+        tk.Frame(f, bg=C("border2"), height=1).pack(fill="x")
+
+        # KPI 指标带：四列共享水平线 + 竖向细线分隔，不堆四张笨重卡
+        kpi = tk.Frame(f, bg=C("surface"))
+        kpi.pack(fill="x", pady=S(4))
+        for i in range(4):
+            kpi.grid_columnconfigure(i, weight=1, uniform="kpi")
+        self.ov_kpis = {}
         specs = [
-            ("status", "运行状态", "正常"),
-            ("anchors", "监控主播", "0 位"),
-            ("live", "正在直播", "0 位"),
-            ("uptime", "连续运行时间", "-"),
+            ("anchors", "启用监控主播", "0 位", ""),
+            ("live", "正在直播", "0 位", ""),
+            ("uptime", "连续运行时间", "0 分钟", "自程序本次启动起"),
+            ("latency", "接口响应延迟", "— ms", "B 站公开状态接口"),
         ]
-        for i, (key, title, val) in enumerate(specs):
-            card = self._card(f)
-            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0 if i == 3 else 8), pady=(0, 14))
-            card.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(card, text=title, font=T_MUTED, text_color=C_MUTED, anchor="w").grid(
-                row=0, column=0, sticky="w", padx=18, pady=(16, 8)
-            )
-            lbl = ctk.CTkLabel(card, text=val, font=T_METRIC, text_color=C_TEXT, anchor="w")
-            lbl.grid(row=1, column=0, sticky="w", padx=18)
-            sub = ctk.CTkLabel(card, text="", font=T_MUTED, text_color=C_MUTED, anchor="w", wraplength=190, justify="left")
-            sub.grid(row=2, column=0, sticky="w", padx=18, pady=(6, 16))
-            self.ov_cards[key] = (lbl, sub)
+        for i, (key, label, val, sub) in enumerate(specs):
+            cell = tk.Frame(kpi, bg=C("surface"))
+            cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else S(20), S(16)), pady=S(16))
+            if i > 0:
+                tk.Frame(kpi, bg=C("border2"), width=1).grid(row=0, column=i, sticky="ns", padx=(0, 0)) if False else None
+            tk.Label(cell, text=label, font=F(12), bg=C("surface"), fg=C("text3"), anchor="w").pack(anchor="w")
+            vl = tk.Label(cell, text=val, font=F(25, "medium", mono=(key in ("live", "uptime", "latency"))),
+                          bg=C("surface"), fg=C("text"), anchor="w")
+            vl.pack(anchor="w", pady=(S(8), S(4)))
+            sl = tk.Label(cell, text=sub, font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w")
+            sl.pack(anchor="w")
+            self.ov_kpis[key] = (vl, sl, cell)
+        # 竖向分隔线单独画在列间隙（用 place 叠加）
+        for frac in (0.25, 0.5, 0.75):
+            ln = tk.Frame(kpi, bg=C("border2"), width=1)
+            ln.place(relx=frac, y=S(18), relheight=1.0, height=-S(36))
 
-        # 两栏：左状态明细、右快捷操作（消除原先大片空白）
-        lower = ctk.CTkFrame(f, fg_color="transparent")
-        lower.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 12))
+        tk.Frame(f, bg=C("border2"), height=1).pack(fill="x", pady=(0, S(20)))
+
+        lower = tk.Frame(f, bg=C("surface"))
+        lower.pack(fill="x")
+        lower.grid_columnconfigure(0, weight=3, uniform="ovlow")
+        lower.grid_columnconfigure(1, weight=2, uniform="ovlow")
         lower.grid_rowconfigure(0, weight=1)
-        lower.grid_columnconfigure(0, weight=3, uniform="lower")
-        lower.grid_columnconfigure(1, weight=2, uniform="lower")
 
-        detail = self._section_card(lower, "运行状态明细", "检测与推送的最新观测结果")
-        detail.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        rows = [
-            ("last_check", "最近成功检测", "最近一次完整查询成功的时间"),
-            ("next_check", "下次计划检测", "按当前检测间隔自动执行"),
-            ("api_health", "B 站接口状态", "公开直播状态接口的响应情况"),
-            ("bark_result", "Bark 最近推送", "最近一次推送到 iPhone 的结果"),
-        ]
+        left_c = tk.Frame(lower, bg=C("surface"))
+        left_c.grid(row=0, column=0, sticky="nsew", padx=(0, S(28)))
+        self._sec_head(left_c, "运行明细", "检测线程与 Bark 推送的最新观测结果")
         self.ov_fields = {}
-        for idx, (k, label, desc) in enumerate(rows):
-            row = ctk.CTkFrame(detail, fg_color="transparent")
-            row.pack(fill="x", padx=20, pady=0)
-            left = ctk.CTkFrame(row, fg_color="transparent")
-            left.pack(side="left", pady=10)
-            ctk.CTkLabel(left, text=label, font=T_FORM, text_color=C_TEXT, anchor="w").pack(anchor="w")
-            ctk.CTkLabel(left, text=desc, font=T_TINY, text_color=C_MUTED, anchor="w").pack(anchor="w", pady=(1, 0))
-            v = ctk.CTkLabel(row, text="-", font=T_FORM, text_color=C_TEXT, anchor="e", wraplength=340, justify="right")
-            v.pack(side="right", padx=(12, 0))
-            self.ov_fields[k] = v
-            if idx != len(rows) - 1:
-                self._divider(detail).pack(fill="x", padx=20)
-
-        ops = self._section_card(lower, "快捷操作", "常用操作无需离开本页")
-        ops.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        op_defs = [
-            ("立即检测一次", "马上查询所有主播当前状态", self._check_now, True),
-            ("发送 Bark 测试通知", "验证 iPhone 能否收到推送", self._send_test_bark, False),
-            ("打开运行日志", "查看按天轮转的详细日志", self.actions["open_logs"], False),
+        det_specs = [
+            ("last_check", "最近成功检测"),
+            ("next_check", "下次计划检测"),
+            ("api_health", "B 站接口状态"),
+            ("bark_result", "Bark 最近推送"),
         ]
-        for i, (title, desc, cmd, primary) in enumerate(op_defs):
-            row = ctk.CTkFrame(ops, fg_color="transparent")
-            row.pack(fill="x", padx=20, pady=10)
-            ctk.CTkLabel(row, text=title, font=T_FORM, text_color=C_TEXT, anchor="w").pack(anchor="w")
-            ctk.CTkLabel(row, text=desc, font=T_TINY, text_color=C_MUTED, anchor="w").pack(anchor="w", pady=(1, 0))
-            self._btn(row, "执行" if primary else "打开", cmd, primary=primary,
-                      secondary=not primary, width=76, height=30).pack(side="right")
-            if i != len(op_defs) - 1:
-                self._divider(ops).pack(fill="x", padx=20)
-        self.ov_op_hint = ctk.CTkLabel(ops, text="", font=T_MUTED, text_color=C_MUTED,
-                                       anchor="w", wraplength=340, justify="left")
-        self.ov_op_hint.pack(anchor="w", padx=20, pady=(0, 14))
+        for idx, (k, label) in enumerate(det_specs):
+            r = tk.Frame(left_c, bg=C("surface"))
+            r.pack(fill="x")
+            tk.Label(r, text=label, font=F(12.5), bg=C("surface"), fg=C("text2"), anchor="w",
+                     pady=S(11)).pack(side="left")
+            v = tk.Label(r, text="—", font=F(12.5, mono=(k in ("last_check", "next_check"))),
+                         bg=C("surface"), fg=C("text"), anchor="e", wraplength=S(260), justify="right")
+            v.pack(side="right")
+            self.ov_fields[k] = v
+            tk.Frame(left_c, bg=C("border1"), height=1).pack(fill="x")
 
-        self.ov_warn_card = ctk.CTkFrame(f, fg_color=("#fff8eb", "#3a2b12"), corner_radius=10,
-                                         border_width=1, border_color=("#f5d9a8", "#6b4f1d"))
-        self.ov_warn_label = ctk.CTkLabel(self.ov_warn_card, text="", font=T_FORM,
-                                          text_color=("#92400e", "#fbbf24"), wraplength=980, justify="left")
-        self.ov_warn_label.pack(anchor="w", padx=16, pady=12)
-        return f
+        right_c = tk.Frame(lower, bg=C("surface"))
+        right_c.grid(row=0, column=1, sticky="nsew", padx=(S(6), 0))
+        self._sec_head(right_c, "快捷操作", "常用动作直接执行")
+        ops = [
+            ("立即检测一次", "马上查询所有主播当前状态", "立即检测", self._check_now, True),
+            ("发送 Bark 测试通知", "验证 iPhone 能否正常收到推送", "发送测试", self._send_test_bark, False),
+            ("打开运行日志", "查看按天轮转的详细运行日志", "打开日志", self.actions.get("open_logs", self._open_config_dir), False),
+        ]
+        for title, desc, bt, cmd, primary in ops:
+            r = tk.Frame(right_c, bg=C("surface"))
+            r.pack(fill="x")
+            lf = tk.Frame(r, bg=C("surface"))
+            lf.pack(side="left", fill="both", expand=True, pady=S(9))
+            tk.Label(lf, text=title, font=F(12.5), bg=C("surface"), fg=C("text"), anchor="w").pack(anchor="w")
+            tk.Label(lf, text=desc, font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w").pack(anchor="w", pady=(S(2), 0))
+            uk.Button(r, text=bt, kind="secondary", width=86, height=31, font_size=12,
+                      command=cmd).pack(side="right", padx=(S(10), 0), pady=S(10))
+            tk.Frame(right_c, bg=C("border1"), height=1).pack(fill="x")
+        self.ov_op_hint = tk.Label(right_c, text="", font=F(11.5), bg=C("surface"), fg=C("text3"),
+                                   anchor="w", wraplength=S(340), justify="left")
+        self.ov_op_hint.pack(anchor="w", pady=(S(10), 0))
+
+        self.ov_warn_frame = tk.Frame(f, bg=C("warn_bg"), highlightthickness=1,
+                                      highlightbackground=C("warn_border"), bd=0)
+        self.ov_warn_label = tk.Label(self.ov_warn_frame, text="", font=F(12), bg=C("warn_bg"),
+                                      fg=C("warn_text"), anchor="w", justify="left",
+                                      wraplength=S(780), padx=S(14), pady=S(11))
+        self.ov_warn_label.pack(fill="x")
+        return outer
 
     def _refresh_overview(self, force: bool):
         ov = self.engine.get_overview()
-        hcolor = {"ok": "#16a34a", "warning": "#d97706", "critical": "#dc2626", "paused": "#667085"}.get(ov["health"], "#16a34a")
-        l, sub = self.ov_cards["status"]
-        l.configure(text=ov["health_label"], text_color=hcolor,
-                    font=F(19 if len(ov["health_label"]) > 5 else 23, True))
-        sub.configure(text="已暂停自动轮询" if ov["paused"] else f"检测间隔 {ov['interval_sec']} 秒")
+        dot_key = {"ok": "green_dot", "warning": "amber_dot", "critical": "red_dot", "paused": "gray_dot"}.get(ov["health"], "green_dot")
+        self.ov_big_dot.set_color(C(dot_key))
+        self.ov_status_lbl.configure(text=ov["health_label"])
+        interval = int(self.cfg.get("interval_sec", 30))
+        self.ov_status_sub.configure(text=("已暂停自动轮询，点击右上角「恢复监控」继续" if ov["paused"]
+                                           else f"每 {interval} 秒自动查询一次 · 状态变化自动推送 Bark"))
 
-        l, sub = self.ov_cards["anchors"]
-        l.configure(text=f"{ov['anchor_count']} 位")
-        sub.configure(text=f"启用监控（列表共 {ov['total_anchor_count']} 位）")
+        if ov.get("live_count"):
+            names = "、".join(ov.get("live_names") or [])
+            self.ov_live_pill.configure(bg=C("live_soft"))
+            self.ov_live_pill_lbl.configure(bg=C("live_soft"), fg=C("live_text"),
+                                            text=f"● 正在直播 {ov['live_count']} 位  ·  {names[:22]}"[:60])
+        else:
+            self.ov_live_pill.configure(bg=C("subtle"))
+            self.ov_live_pill_lbl.configure(bg=C("subtle"), fg=C("text3"),
+                                            text=f"当前无正式直播 · 轮播 {ov.get('round_count', 0)} 位")
 
-        l, sub = self.ov_cards["live"]
-        l.configure(text=f"{ov['live_count']} 位", text_color="#e11d48" if ov["live_count"] else self._hex(C_TEXT))
+        k = self.ov_kpis
+        k["anchors"][0].configure(text=f"{ov['anchor_count']} 位")
+        k["anchors"][1].configure(text=f"列表总计 {ov.get('total_anchor_count', ov['anchor_count'])} 位")
+        k["live"][0].configure(text=f"{ov['live_count']} 位", fg=C("live_text") if ov["live_count"] else C("text"))
         names = "、".join(ov.get("live_names") or [])
-        sub.configure(text=(names[:18] + "…") if len(names) > 18 else (names or f"轮播 {ov['round_count']} 位（不计入正式直播）"))
-
-        l, sub = self.ov_cards["uptime"]
-        l.configure(text=format_duration(ov["uptime_sec"]), font=T_METRIC_SM)
-        sub.configure(text="自程序本次启动起连续运行")
+        k["live"][1].configure(text=(names if len(names) <= 12 else names[:11] + "…") if names else "暂无在播主播")
+        k["uptime"][0].configure(text=format_duration(ov["uptime_sec"]))
+        lat = ov.get("api_latency_ms") or 0
+        k["latency"][0].configure(text=f"{lat} ms" if lat else "—")
+        k["latency"][1].configure(text="B 站公开状态接口")
 
         self.ov_fields["last_check"].configure(
-            text=fmt_ts(ov["last_success_check"]) if ov["last_success_check"] else "尚未成功检测"
-        )
-        next_in = max(0, int(ov["next_check_ts"] - time.time()))
+            text=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ov["last_success_check"])) if ov["last_success_check"] else "尚未成功检测")
+        next_in = max(0, int((ov.get("next_check_ts") or 0) - time.time()))
+        next_ts = ov.get("next_check_ts") or 0
         self.ov_fields["next_check"].configure(
-            text=f"{fmt_ts(ov['next_check_ts']) if ov['next_check_ts'] > time.time() else '即将检测'} · 约 {next_in} 秒后"
-        )
-        lat = ov.get("api_latency_ms") or 0
+            text=f"{time.strftime('%H:%M:%S', time.localtime(next_ts)) if next_ts > time.time() else '即将检测'}（约 {next_in}s）")
         self.ov_fields["api_health"].configure(
-            text=f"{ov['api_health']}" + (f" · {lat} ms" if ov["api_health"] == "正常" and lat else ""),
-            text_color=self._hex(C_MUTED) if ov["api_health"] in ("正常", "已暂停检测") else self._hex(C_WARNING),
-        )
+            text=ov["api_health"],
+            fg=C("text") if ov["api_health"] in ("正常", "已暂停检测") else C("amber"))
         lb = ov.get("last_bark") or {}
-        btxt = (time.strftime("%H:%M:%S", time.localtime(lb["ts"])) + " · " + lb.get("text", "")) if lb else "暂无推送记录"
-        self.ov_fields["bark_result"].configure(text=btxt)
+        self.ov_fields["bark_result"].configure(
+            text=(time.strftime("%H:%M:%S", time.localtime(lb.get("ts", 0))) + " · " + str(lb.get("text", ""))) if lb else "暂无推送记录")
 
         warns = []
         if ov.get("config_warning"):
             warns.append(ov["config_warning"])
         if not ov.get("bark_configured"):
-            warns.append("尚未配置 Bark 设备密钥：请到「程序设置」添加密钥，否则无法向 iPhone 发送开播推送。")
+            warns.append("尚未配置 Bark 设备密钥：请到「程序设置 → Bark 推送」添加密钥，否则无法向 iPhone 推送开播提醒。")
         if ov.get("failed_push_count"):
-            warns.append(f"有 {ov['failed_push_count']} 条推送记录处于失败/部分失败状态，可在「推送记录」查看并重发。")
+            warns.append(f"有 {ov['failed_push_count']} 条推送处于失败/部分失败状态，可在「推送记录」查看并重发。")
         if warns:
             self.ov_warn_label.configure(text="\n".join("• " + w for w in warns))
-            self.ov_warn_card.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(12, 0))
+            if not self.ov_warn_frame.winfo_ismapped():
+                self.ov_warn_frame.pack(fill="x", pady=(S(18), S(4)))
         else:
-            self.ov_warn_card.grid_forget()
+            self.ov_warn_frame.pack_forget()
 
-    # ---------------- 2. 主播管理 ----------------
+    # ==================== 2. 主播管理 ====================
     def _build_anchors_page(self):
-        f = ctk.CTkFrame(self.container, fg_color="transparent")
-        f.grid_rowconfigure(2, weight=1)
-        f.grid_columnconfigure(0, weight=1)
-
-        add_card = self._section_card(f, "添加主播", "支持 UID、直播间号、个人空间链接或直播间链接，自动获取昵称与头像")
-        add_card.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        row = ctk.CTkFrame(add_card, fg_color="transparent")
-        row.pack(fill="x", padx=20, pady=(14, 4))
-        self.add_entry = ctk.CTkEntry(
-            row, placeholder_text="粘贴 UID、直播间号或 B 站链接，例如 123456 / https://live.bilibili.com/123456",
-            font=T_FORM, height=38, corner_radius=8, border_width=1, border_color=C_BORDER_STRONG,
-        )
-        self.add_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        f = tk.Frame(self.page_container, bg=C("surface"))
+        top = tk.Frame(f, bg=C("surface"))
+        top.pack(fill="x", padx=(S(28), S(28)), pady=(S(18), S(10)))
+        self.add_entry = uk.Entry(top, placeholder="输入 UID、直播间号或 B 站个人空间 / 直播间链接",
+                                  height=36, font_size=13, command=None)
+        self.add_entry.pack(side="left", fill="x", expand=True, padx=(0, S(10)))
         self.add_entry.bind("<Return>", lambda e: self._add_anchor())
-        self.add_btn = self._btn(row, "添加主播", self._add_anchor, primary=True, width=104, height=38)
+        self.add_btn = uk.Button(top, text="添加主播", icon="plus", kind="primary",
+                                 width=110, height=36, font_size=13, command=self._add_anchor)
         self.add_btn.pack(side="left")
-        self.add_hint = ctk.CTkLabel(add_card, text="", font=T_MUTED, text_color=C_MUTED, anchor="w")
-        self.add_hint.pack(anchor="w", padx=20, pady=(0, 14))
 
-        toolbar = ctk.CTkFrame(f, fg_color="transparent")
-        toolbar.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        self.anchor_search = ctk.CTkEntry(
-            toolbar, placeholder_text="搜索昵称 / 直播标题 / UID", width=250, height=34,
-            font=T_FORM, corner_radius=8, border_width=1, border_color=C_BORDER_STRONG,
-        )
-        self.anchor_search.pack(side="left", padx=(0, 12))
+        bar = tk.Frame(f, bg=C("surface"))
+        bar.pack(fill="x", padx=(S(28), S(28)), pady=(0, S(8)))
+        self.anchor_search = uk.Entry(bar, placeholder="搜索昵称 / 标题 / UID", width=236,
+                                      height=34, font_size=12.5)
+        self.anchor_search.pack(side="left", padx=(0, S(12)))
         self.anchor_search.bind("<KeyRelease>", lambda e: self._refresh_anchors(True))
-        self.anchor_filter = _SegmentedControl(
-            toolbar, ["全部", "直播中", "轮播", "未开播", "已暂停"], "全部",
-            lambda v: self._refresh_anchors(True), self._hex(C_TEXT), height=34,
-        )
+        self.anchor_filter = uk.Segmented(bar, ["全部", "直播中", "轮播", "未开播", "已暂停"],
+                                          default="全部", height=34, font_size=12,
+                                          command=lambda v: self._refresh_anchors(True))
         self.anchor_filter.pack(side="left")
+        self.add_hint = tk.Label(bar, text="", font=F(12), bg=C("surface"), fg=C("text3"), anchor="e")
+        self.add_hint.pack(side="right")
 
-        self.anchor_scroll = ctk.CTkScrollableFrame(
-            f, fg_color="transparent", corner_radius=0,
-            scrollbar_button_color=C_BORDER, scrollbar_button_hover_color=C_BORDER_STRONG,
-        )
-        self.anchor_scroll.grid(row=2, column=0, sticky="nsew")
-        self.anchor_scroll.grid_columnconfigure(0, weight=1)
-        self._avatar_jobs_inflight = set()
+        # 列表头说明行
+        head = tk.Frame(f, bg=C("surface"))
+        head.pack(fill="x", padx=(S(28), S(28)), pady=(0, S(2)))
+        self.anchor_count_lbl = tk.Label(head, text="", font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w")
+        self.anchor_count_lbl.pack(side="left")
+        tk.Label(head, text="右侧：监控开关 · 通知开关 · 排序 / 打开 / 编辑 / 删除",
+                 font=F(11), bg=C("surface"), fg=C("text3"), anchor="e").pack(side="right")
+
+        self.anchor_scroll = uk.SmoothScroll(f, bg=C("surface"), gutter=14)
+        self.anchor_scroll.pack(fill="both", expand=True, padx=(S(24), S(20)), pady=(0, S(12)))
+        tk.Frame(self.anchor_scroll.inner, bg=C("border2"), height=1).pack(fill="x")
         return f
 
-    def _get_avatar_ctk(self, uid: int, name: str, face: str):
-        key = f"{uid}_{face[-12:] if face else 'default'}"
-        if key in self._avatar_ctk_cache:
-            return self._avatar_ctk_cache[key]
+    def _find_cached_avatar(self, uid: int, face: str) -> str:
+        try:
+            if face:
+                h = hashlib.md5(face.encode("utf-8")).hexdigest()[:10]
+                p = os.path.join(self.paths["avatar_dir"], f"{uid}_{h}.jpg")
+                if os.path.exists(p):
+                    return p
+            files = sorted(glob.glob(os.path.join(self.paths["avatar_dir"], f"{uid}_*.jpg")),
+                           key=os.path.getmtime, reverse=True)
+            return files[0] if files else ""
+        except Exception:
+            return ""
+
+    def _avatar_photo(self, uid: int, name: str, face: str, px: int):
         local = self._find_cached_avatar(uid, face)
-        if not local and face and key not in self._avatar_jobs_inflight:
-            self._avatar_jobs_inflight.add(key)
-            avatar_dir = self.paths["avatar_dir"]
-            def _dl():
-                try:
-                    self.engine.bili.cache_avatar(face, avatar_dir, uid)
-                finally:
-                    self._avatar_jobs_inflight.discard(key)
-                    self._avatar_ctk_cache.pop(key, None)
-                    self._ui_queue.put(("done", lambda r, e: self._refresh_anchors(True) if self._visible else None, None, None))
-            threading.Thread(target=_dl, daemon=True).start()
+        key = (int(uid), px, local, os.path.getmtime(local) if local and os.path.exists(local) else 0)
+        if key in self._avatar_img_cache:
+            return self._avatar_img_cache[key]
+        im = None
         if local and os.path.exists(local):
             try:
-                im = Image.open(local).convert("RGB").resize((44, 44), Image.LANCZOS)
+                im = Image.open(local).convert("RGBA")
             except Exception:
-                im = self._placeholder_avatar(uid)
-        else:
-            im = self._placeholder_avatar(uid)
-        im = self._round_image(im, 44)
-        ctkim = ctk.CTkImage(light_image=im, dark_image=im, size=(44, 44))
-        self._avatar_ctk_cache[key] = ctkim
-        return ctkim
-
-    def _find_cached_avatar(self, uid: int, face: str) -> str:
-        import glob, hashlib
-        if face:
-            h = hashlib.md5(face.encode("utf-8")).hexdigest()[:10]
-            p = os.path.join(self.paths["avatar_dir"], f"{uid}_{h}.jpg")
-            if os.path.exists(p):
-                return p
-        files = sorted(glob.glob(os.path.join(self.paths["avatar_dir"], f"{uid}_*.jpg")), key=os.path.getmtime, reverse=True)
-        return files[0] if files else ""
-
-    def _placeholder_avatar(self, uid: int) -> Image.Image:
-        palette = [(37, 99, 235, 255), (219, 39, 119, 255), (16, 185, 129, 255), (139, 92, 246, 255), (217, 119, 6, 255)]
-        bg = palette[int(uid) % len(palette)]
-        return draw_tv_on_bg(bg, (255, 255, 255, 255), 96).resize((44, 44), Image.LANCZOS)
-
-    @staticmethod
-    def _round_image(im: Image.Image, size: int) -> Image.Image:
-        im = im.resize((size, size), Image.LANCZOS).convert("RGBA")
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        out.paste(im, (0, 0), mask)
+                im = None
+        if im is None:
+            if face and key not in self._avatar_jobs_inflight:
+                self._avatar_jobs_inflight.add(key)
+                avatar_dir = self.paths["avatar_dir"]
+                def _dl():
+                    try:
+                        self.engine.bili.cache_avatar(face, avatar_dir, uid)
+                    except Exception:
+                        pass
+                    finally:
+                        self._avatar_jobs_inflight.discard(key)
+                        self._avatar_img_cache.clear()
+                        self.post_ui(lambda: self._refresh_anchors(True) if self._visible else None)
+                threading.Thread(target=_dl, daemon=True).start()
+            # 素色首字圆形占位（无彩色贴纸感）
+            ss = px * 4
+            im = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            bg_hex = C("subtle")
+            fg_hex = C("text2")
+            d.ellipse([0, 0, ss - 1, ss - 1], fill=bg_hex, outline=C("border2"), width=max(2, ss // 96))
+            ch = (name or "·")[0]
+            fnt = self.font_spec.f(0, "medium")  # placeholder
+            from PIL import ImageFont
+            pil_font = None
+            font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "SourceHanSansCN-Medium.otf")
+            try:
+                pil_font = ImageFont.truetype(font_path, int(ss * 0.44))
+            except Exception:
+                pil_font = ImageFont.load_default()
+            bbox = d.textbbox((0, 0), ch, font=pil_font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            d.text(((ss - tw) / 2 - bbox[0], (ss - th) / 2 - bbox[1]), ch, font=pil_font, fill=fg_hex)
+            out = ImageTk.PhotoImage(im.resize((px, px), Image.LANCZOS))
+            self._avatar_img_cache[key] = out
+            return out
+        # 圆形裁切真实头像
+        im = im.resize((px, px), Image.LANCZOS).convert("RGBA")
+        mask = Image.new("L", (px * 4, px * 4), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, px * 4 - 1, px * 4 - 1), fill=255)
+        mask = mask.resize((px, px), Image.LANCZOS)
+        out_im = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+        out_im.paste(im, (0, 0), mask)
+        out = ImageTk.PhotoImage(out_im)
+        self._avatar_img_cache[key] = out
         return out
-
-    def _add_anchor(self):
-        text = self.add_entry.get().strip()
-        if not text:
-            return
-        self.add_btn.configure(state="disabled")
-        self.add_hint.configure(text="正在识别并获取主播信息…", text_color=self._hex(C_MUTED))
-        def _done(res, err):
-            self.add_btn.configure(state="normal")
-            if err:
-                self.add_hint.configure(text=err, text_color=self._hex(C_DANGER))
-                return
-            ok, msg = res
-            self.add_hint.configure(text=msg, text_color=self._hex(C_SUCCESS) if ok else self._hex(C_DANGER))
-            if ok:
-                self.add_entry.delete(0, "end")
-            self._refresh_anchors(True)
-        self._run_async(lambda: self.engine.add_anchor_by_input(text), _done)
 
     def _refresh_anchors(self, force: bool = False):
         anchors = self.db.list_anchors()
@@ -953,7 +1443,7 @@ class MonitorGUI:
         filt = self.anchor_filter.get() if hasattr(self, "anchor_filter") else "全部"
         filtered = []
         for a in anchors:
-            disp = a.get("custom_name") or a.get("name")
+            disp = a.get("custom_name") or a.get("name") or ""
             if kw and kw not in disp.lower() and kw not in (a.get("title") or "").lower() and kw not in str(a["uid"]):
                 continue
             if filt == "直播中" and not (a["enabled"] and a["live_status"] == 1):
@@ -967,215 +1457,286 @@ class MonitorGUI:
             filtered.append(a)
 
         now = time.time()
-        sig = (
-            tuple(
-                (a["uid"], a["custom_name"], a["name"], a["enabled"], a["notify_start"], a["live_status"],
-                 a["title"], a["room_id"], a["face"], a["session_key"], a["offline_streak"],
-                 int(now // 60) if a["live_status"] == 1 else 0)
-                for a in filtered
-            ),
-            self._is_dark(),
-        )
+        sig = (tuple((a["uid"], a.get("custom_name"), a["name"], a["enabled"], a["notify_start"],
+                      a["live_status"], a["title"], a["room_id"], a["face"], a["last_start_ts"],
+                      int(now // 60) if a["live_status"] == 1 else 0) for a in filtered), self._is_dark_eff)
+        self.anchor_count_lbl.configure(text=f"共 {len(filtered)} 位符合条件（列表总计 {len(anchors)} 位）")
         if not force and sig == self._last_anchor_sig:
             return
         self._last_anchor_sig = sig
 
-        for child in list(self.anchor_scroll.winfo_children()):
+        inner = self.anchor_scroll.inner
+        for child in list(inner.winfo_children()):
             child.destroy()
+        tk.Frame(inner, bg=C("border2"), height=1).pack(fill="x")
         if not filtered:
-            self._empty_state(
-                self.anchor_scroll, "暂无符合条件的主播",
-                "在上方输入 UID 或直播间链接添加，或切换筛选条件",
-            ).pack(pady=48)
+            box = tk.Frame(inner, bg=C("surface"))
+            box.pack(pady=S(56))
+            tk.Label(box, text="没有符合条件的主播", font=F(13, "medium"), bg=C("surface"), fg=C("text2")).pack()
+            tk.Label(box, text="在上方粘贴 UID 或直播间链接添加，或切换筛选条件", font=F(12),
+                     bg=C("surface"), fg=C("text3")).pack(pady=(S(6), 0))
             return
-        for idx, a in enumerate(filtered):
-            self._build_anchor_card(a)
+        for a in filtered:
+            self._build_anchor_row(a)
 
-    def _build_anchor_card(self, a: dict):
-        uid = a["uid"]
-        card = self._card(self.anchor_scroll)
-        card.pack(fill="x", pady=4, padx=2)
-        card.grid_columnconfigure(0, weight=0, minsize=44)
-        card.grid_columnconfigure(1, weight=5, minsize=170)
-        card.grid_columnconfigure(2, weight=6, minsize=230)
-        card.grid_columnconfigure(3, weight=0, minsize=258)
+    def _build_anchor_row(self, a: dict):
+        uid = int(a["uid"])
+        bg = C("surface")
+        row = tk.Frame(self.anchor_scroll.inner, bg=bg, height=S(78))
+        row.pack(fill="x")
+        row.pack_propagate(False)
+        tk.Frame(row, bg=C("border1"), height=1).place(relx=0, rely=1.0, y=-1, relwidth=1.0, height=1)
 
+        # 右侧固定打包（保证永远不被文字挤压）
+        acts = tk.Frame(row, bg=bg)
+        acts.pack(side="right", padx=(S(8), S(10)))
+        for icon, tip, cmd, col, hfg in [
+            ("chev_up", "上移顺序", lambda u=uid: self._move_anchor(u, -1), "text2", None),
+            ("chev_down", "下移顺序", lambda u=uid: self._move_anchor(u, 1), "text2", None),
+            ("external", "打开直播间", lambda r=a["room_id"], u=uid: self._open_live_room(r, u), "text2", None),
+            ("edit", "编辑备注 / 通知", lambda r=a: self._edit_anchor_dialog(r), "text2", None),
+            ("trash", "删除主播", lambda u=uid, n=(a.get("custom_name") or a["name"]): self._delete_anchor(u, n), "text3", C("red")),
+        ]:
+            ib = uk.IconButton(acts, icon, cmd, size=29, icon_size=15, tooltip=tip, color_key=col, hover_fg=hfg)
+            ib.pack(side="left", padx=S(1))
+
+        sw_box = tk.Frame(row, bg=bg)
+        sw_box.pack(side="right", padx=(S(6), S(10)))
+        sw1 = uk.Switch(sw_box, value=bool(a["enabled"]),
+                        command=lambda v, u=uid: self._set_anchor_field(u, "enabled", 1 if v else 0))
+        sw1.pack(side="left", padx=(S(2), S(5)), pady=S(27))
+        tk.Label(sw_box, text="监控", font=F(11.5), bg=bg, fg=C("text2")).pack(side="left", padx=(0, S(12)))
+        sw2 = uk.Switch(sw_box, value=bool(a["notify_start"]),
+                        command=lambda v, u=uid: self._set_anchor_field(u, "notify_start", 1 if v else 0))
+        sw2.pack(side="left", padx=(0, S(5)), pady=S(27))
+        tk.Label(sw_box, text="通知", font=F(11.5), bg=bg, fg=C("text2")).pack(side="left")
+
+        # 左侧头像
         disp_name = a.get("custom_name") or a.get("name") or f"UID {uid}"
-        av = self._get_avatar_ctk(uid, disp_name, a.get("face") or "")
-        ctk.CTkLabel(card, image=av, text="").grid(row=0, column=0, rowspan=2, padx=(16, 12), pady=14)
+        av_px = S(44)
+        av_lbl = tk.Label(row, bg=bg, bd=0, highlightthickness=0)
+        av_lbl.pack(side="left", padx=(S(10), S(12)), pady=S(17))
+        av_ph = self._avatar_photo(uid, disp_name, a.get("face") or "", av_px)
+        av_lbl._photo_ref = av_ph
+        av_lbl.configure(image=av_ph)
 
-        # 左列：昵称 + 状态徽章 + UID/房间
-        left = ctk.CTkFrame(card, fg_color="transparent")
-        left.grid(row=0, column=1, rowspan=2, sticky="nw", pady=14)
-        name_row = ctk.CTkFrame(left, fg_color="transparent")
-        name_row.pack(anchor="w", fill="x")
-        lbl_name = ctk.CTkLabel(name_row, text=disp_name, font=F(13, True), text_color=C_TEXT, anchor="w")
-        lbl_name.pack(side="left")
+        # 中部弹性信息区
+        mid = tk.Frame(row, bg=bg)
+        mid.pack(side="left", fill="both", expand=True, padx=(0, S(6)), pady=S(12))
+        line1 = tk.Frame(mid, bg=bg)
+        line1.pack(fill="x")
+        name_lbl = tk.Label(line1, text=disp_name, font=F(13, "medium"), bg=bg, fg=C("text"), anchor="w", bd=0)
+        name_lbl.pack(side="left")
+        uk.Tooltip(name_lbl, disp_name)
+
         ls = a["live_status"] if a["enabled"] else -2
-        p = STATUS_PILL.get(ls, STATUS_PILL[-1])
-        pill_txt = "已暂停" if ls == -2 else STATUS_TEXT.get(ls, "未知")
-        ctk.CTkLabel(name_row, text=f" {pill_txt} ", font=T_TINY, fg_color=(p[0], p[1]),
-                     text_color=(p[2], p[3]), corner_radius=6).pack(side="left", padx=(8, 0), pady=2)
-        _Tooltip(lbl_name, disp_name)
-        ctk.CTkLabel(left, text=f"UID {uid} · 房间 {a['room_id']}", font=T_MUTED,
-                     text_color=C_MUTED, anchor="w").pack(anchor="w", pady=(5, 0))
-
-        # 中列：直播标题与时间说明（两行上限，超长悬停显示全文）
-        mid = ctk.CTkFrame(card, fg_color="transparent")
-        mid.grid(row=0, column=2, rowspan=2, sticky="nsew", padx=(12, 8), pady=14)
-        title_txt = a.get("title") or "（暂无直播标题）"
-        short_title = title_txt if len(title_txt) <= 38 else title_txt[:36] + "…"
-        lbl_title = ctk.CTkLabel(mid, text=short_title, font=T_FORM, text_color=C_TEXT,
-                                 anchor="w", wraplength=300, justify="left")
-        lbl_title.pack(anchor="w")
-        _Tooltip(lbl_title, title_txt)
-        now = time.time()
-        if a["live_status"] == 1 and a["last_start_ts"]:
-            tinfo = f"本场已播 {now_dur(a['last_start_ts'])} · 开播于 {time.strftime('%H:%M:%S', time.localtime(a['last_start_ts']))}"
-        elif a["live_status"] == 1 and a["session_first_seen"]:
-            tinfo = f"本场已播约 {now_dur(a['session_first_seen'])}（按检测时间）"
+        if ls == 1:
+            st_txt, st_fg = "直播中", C("green")
+        elif ls == 2:
+            st_txt, st_fg = "轮播中", C("amber")
+        elif ls == -2:
+            st_txt, st_fg = "已暂停监控", C("text3")
+        elif ls == 0:
+            st_txt, st_fg = "未开播", C("text3")
         else:
-            sess = self.db.list_sessions(uid=uid, limit=1)
-            tinfo = f"最近开播 {fmt_ts(sess[0]['api_start_ts'] or sess[0]['first_detected_ts'])}" if sess else "尚未监测到开播记录"
-        ctk.CTkLabel(mid, text=tinfo, font=T_MUTED, text_color=C_MUTED, anchor="w").pack(anchor="w", pady=(5, 0))
+            st_txt, st_fg = "状态未知", C("text3")
+        tk.Label(line1, text=f"  ·  {st_txt}", font=F(11.5), bg=bg, fg=st_fg, anchor="w").pack(side="left")
 
-        # 右列：开关与操作按钮（两行清晰分区）
-        right = ctk.CTkFrame(card, fg_color="transparent")
-        right.grid(row=0, column=3, rowspan=2, sticky="ne", padx=(0, 16), pady=12)
-        sw_row = ctk.CTkFrame(right, fg_color="transparent")
-        sw_row.pack(anchor="e", pady=(0, 6))
-        en_var = tk.BooleanVar(value=bool(a["enabled"]))
-        nt_var = tk.BooleanVar(value=bool(a["notify_start"]))
-        ctk.CTkSwitch(sw_row, text="监控", variable=en_var, width=60, font=T_MUTED,
-                      progress_color=C_PRIMARY,
-                      command=lambda u=uid, v=en_var: self._set_anchor_field(u, "enabled", 1 if v.get() else 0)).pack(side="left", padx=(0, 6))
-        ctk.CTkSwitch(sw_row, text="通知", variable=nt_var, width=60, font=T_MUTED,
-                      progress_color=C_PRIMARY,
-                      command=lambda u=uid, v=nt_var: self._set_anchor_field(u, "notify_start", 1 if v.get() else 0)).pack(side="left")
-
-        btn_row = ctk.CTkFrame(right, fg_color="transparent")
-        btn_row.pack(anchor="e")
-        self._btn(btn_row, "↑", lambda u=uid: self._move(u, -1), width=28, height=28).pack(side="left", padx=2)
-        self._btn(btn_row, "↓", lambda u=uid: self._move(u, 1), width=28, height=28).pack(side="left", padx=2)
-        self._btn(btn_row, "直播间", lambda r=a["room_id"], u=uid: self._open_live_room(r, u),
-                  width=56, height=28, secondary=True).pack(side="left", padx=2)
-        self._btn(btn_row, "编辑", lambda row=a: self._edit_anchor_dialog(row),
-                  width=42, height=28).pack(side="left", padx=2)
-        self._btn(btn_row, "删除", lambda u=uid, n=disp_name: self._delete_anchor(u, n),
-                  width=42, height=28).pack(side="left", padx=2)
+        line1.pack_forget()
+        line1.place(x=0, y=S(2), relwidth=1.0)
+        if a["live_status"] == 1 and a["enabled"]:
+            st_ts = a.get("last_start_ts") or a.get("session_first_seen") or 0
+            time_part = f"已播 {now_dur(st_ts)}" if st_ts else "直播中"
+            sub_txt = f"{a.get('title') or '（无标题）'}   ·   {time_part}"
+        else:
+            sub_txt = f"UID {uid} · 房间 {a['room_id']}   ·   {a.get('title') or '（暂无直播标题）'}"
+        lbl_sub = tk.Label(mid, text=sub_txt, font=F(11.5), bg=bg, fg=C("text3"), anchor="w", bd=0)
+        lbl_sub.place(x=0, y=S(28), relwidth=1.0)
+        lbl_sub._full_sub = sub_txt
+        def _fit_sub(e, full=sub_txt, lb=lbl_sub):
+            fnt = F(11.5)
+            if e.width > 24:
+                t = uk.fit_text(full, fnt, e.width - 4)
+                if lb.cget("text") != t:
+                    lb.configure(text=t)
+        lbl_sub.bind("<Configure>", _fit_sub)
+        uk.Tooltip(lbl_sub, sub_txt)
 
     def _set_anchor_field(self, uid: int, field: str, val: int):
         self.db.update_anchor(uid, {field: int(val)})
         self._last_anchor_sig = None
-        logger.info("主播 uid=%s 设置 %s=%s", uid, field, val)
+        self.refresh_current_page(force=True)
 
-    def _move(self, uid: int, direction: int):
+    def _move_anchor(self, uid: int, direction: int):
         self.db.move_anchor(uid, direction)
         self._last_anchor_sig = None
         self._refresh_anchors(True)
 
     def _open_live_room(self, room_id: int, uid: int):
-        url = f"https://live.bilibili.com/{room_id or uid}"
-        os.startfile(url)
+        os.startfile(f"https://live.bilibili.com/{int(room_id) or int(uid)}")
 
     def _delete_anchor(self, uid: int, name: str):
-        if messagebox.askyesno("删除主播", f"确定从监控列表中删除「{name}」吗？\n历史直播记录仍会保留。"):
-            self.db.delete_anchor(uid)
-            self._last_anchor_sig = None
-            self._refresh_anchors(True)
+        self._confirm_modal("删除主播", f"确定从监控列表中删除「{name}」吗？\n已记录的历史直播场次仍会保留。",
+                            lambda: (self.db.delete_anchor(uid), setattr(self, "_last_anchor_sig", None),
+                                     self._refresh_anchors(True)))
 
     def _edit_anchor_dialog(self, row: dict):
-        win = ctk.CTkToplevel(self.root)
-        win.title("编辑主播信息")
-        win.geometry("440x270")
-        win.transient(self.root)
-        ctk.CTkLabel(win, text=f"UID {row['uid']} · 房间 {row['room_id']}", font=T_MUTED,
-                     text_color=C_MUTED).pack(pady=(22, 8))
-        ctk.CTkLabel(win, text="备注昵称（留空则自动同步 B 站昵称）", font=T_FORM,
-                     text_color=C_TEXT).pack(anchor="w", padx=24)
-        entry = ctk.CTkEntry(win, width=392, font=T_FORM, height=36)
-        entry.insert(0, row.get("custom_name") or "")
-        entry.pack(padx=24, pady=(6, 14))
-        nt_var = tk.BooleanVar(value=bool(row["notify_start"]))
-        ctk.CTkSwitch(win, text="发送开播通知", variable=nt_var, font=T_FORM).pack(anchor="w", padx=24)
+        m = uk.Modal(self, "编辑主播信息", width=480, height=290)
+        self._modals.append(m)
+        uid = row["uid"]
+        tk.Label(m.body, text=f"{row.get('name') or ''}   ·   UID {uid} · 房间 {row['room_id']}",
+                 font=F(12), bg=C("surface"), fg=C("text3"), anchor="w").pack(anchor="w", padx=S(24), pady=(S(18), S(14)))
+        tk.Label(m.body, text="备注昵称（留空则显示 B 站原始昵称）", font=F(12.5),
+                 bg=C("surface"), fg=C("text"), anchor="w").pack(anchor="w", padx=S(24))
+        e = uk.Entry(m.body, placeholder="输入备注昵称", height=36, font_size=13)
+        e.pack(fill="x", padx=S(24), pady=(S(8), S(14)))
+        if row.get("custom_name"):
+            e.set(row["custom_name"])
+        sw_row = tk.Frame(m.body, bg=C("surface"))
+        sw_row.pack(anchor="w", padx=S(24))
+        sw = uk.Switch(sw_row, value=bool(row["notify_start"]))
+        sw.pack(side="left")
+        tk.Label(sw_row, text="为该主播发送开播通知", font=F(12.5), bg=C("surface"), fg=C("text")).pack(side="left", padx=(S(10), 0))
+
         def _save():
-            self.db.update_anchor(row["uid"], {"custom_name": entry.get().strip(), "notify_start": 1 if nt_var.get() else 0})
+            self.db.update_anchor(uid, {"custom_name": e.get().strip(), "notify_start": 1 if sw.get() else 0})
+            self._last_anchor_sig = None
+            self._close_modal(m)
+            self._refresh_anchors(True)
+        uk.Button(m.footer, text="取消", kind="secondary", width=84, height=32,
+                  command=lambda: self._close_modal(m)).pack(side="right", padx=(0, S(20)), pady=S(13))
+        uk.Button(m.footer, text="保存", kind="primary", width=84, height=32,
+                  command=_save).pack(side="right", padx=(0, S(8)), pady=S(13))
+
+    def _add_anchor(self):
+        text = self.add_entry.get().strip()
+        if not text:
+            return
+        self.add_btn.set(state="disabled")
+        self.add_hint.configure(text="正在识别主播信息…", fg=C("text3"))
+
+        def _done(res, err):
+            self.add_btn.set(state="normal")
+            if err:
+                self.add_hint.configure(text=f"添加失败：{err}", fg=C("red"))
+                return
+            ok, msg = res
+            self.add_hint.configure(text=msg, fg=C("green") if ok else C("red"))
+            if ok:
+                self.add_entry.set("")
             self._last_anchor_sig = None
             self._refresh_anchors(True)
-            win.destroy()
-        self._btn(win, "保存", _save, primary=True, width=110).pack(pady=18)
+        self._run_async(lambda: self.engine.add_anchor_by_input(text), _done)
 
-    # ---------------- 3. 直播历史 ----------------
+    # ==================== 3. 直播历史（重点重构） ====================
     def _build_history_page(self):
-        f = ctk.CTkFrame(self.container, fg_color="transparent")
-        f.grid_rowconfigure(2, weight=1)
-        f.grid_columnconfigure(0, weight=1)
+        f = tk.Frame(self.page_container, bg=C("surface"))
 
-        bar = self._card(f)
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        inner = ctk.CTkFrame(bar, fg_color="transparent")
-        inner.pack(fill="x", padx=16, pady=12)
-        ctk.CTkLabel(inner, text="主播", font=T_FORM, text_color=C_MUTED).pack(side="left", padx=(0, 8))
-        self.hist_anchor_menu = ctk.CTkOptionMenu(inner, values=["全部"], width=190, height=32,
-                                                  font=T_FORM, command=lambda v: self._refresh_history(True))
-        self.hist_anchor_menu.pack(side="left", padx=(0, 16))
-        ctk.CTkLabel(inner, text="日期", font=T_FORM, text_color=C_MUTED).pack(side="left", padx=(0, 8))
-        self.hist_date_entry = ctk.CTkEntry(inner, placeholder_text="YYYY-MM-DD（留空全部）",
-                                            width=165, height=32, font=T_FORM)
-        self.hist_date_entry.pack(side="left", padx=(0, 6))
-        self._btn(inner, "今天", lambda: self._set_hist_today(0), height=32, secondary=True).pack(side="left", padx=3)
-        self._btn(inner, "清除", lambda: self._clear_hist_date(), height=32, secondary=True).pack(side="left", padx=3)
-        self._btn(inner, "导出 CSV", self._export_history_csv, primary=True, height=32).pack(side="right")
+        bar = tk.Frame(f, bg=C("surface"))
+        bar.pack(fill="x", padx=(S(28), S(28)), pady=(S(18), S(10)))
+        self.hist_anchor_menu = uk.MenuSelect(bar, ["全部"], default="全部", width=204,
+                                              command=lambda v: self._refresh_history(True), font_size=12.5)
+        self.hist_anchor_menu.pack(side="left")
+        self.hist_date_entry = uk.Entry(bar, placeholder="日期 YYYY-MM-DD", width=152,
+                                        height=34, font_size=12.5)
+        self.hist_date_entry.pack(side="left", padx=(S(10), S(8)))
+        self.hist_date_entry.bind("<KeyRelease>", lambda e: self._refresh_history(True))
+        self.hist_date_entry.bind("<Return>", lambda e: self._refresh_history(True))
+        uk.Button(bar, text="今天", kind="ghost", height=32, font_size=12,
+                  command=lambda: self._set_hist_today(0)).pack(side="left", padx=(0, S(2)))
+        uk.Button(bar, text="清除日期", kind="ghost", height=32, font_size=12,
+                  command=self._clear_hist_date).pack(side="left")
+        uk.Button(bar, text="导出 CSV", icon="export", kind="secondary", width=112, height=34,
+                  font_size=12.5, command=self._export_history_csv).pack(side="right")
 
-        note = ctk.CTkLabel(
-            f, text=            "说明：仅记录本程序实际运行期间监测到的场次，不伪造未监控期间的历史；"
-                    "「接口开播」为 B 站返回的实际开播时间，「检测开播」为本机首次发现时间（表中时间省略年份）。",
-            font=T_MUTED, text_color=C_MUTED, anchor="w", wraplength=1080, justify="left",
-        )
-        note.grid(row=1, column=0, sticky="w", pady=(0, 8))
+        # 表格直接铺在纯白画布上（无厚卡片、无原生箭头滚动条）
+        table_wrap = tk.Frame(f, bg=C("surface"))
+        table_wrap.pack(fill="both", expand=True, padx=(S(24), S(20)), pady=(0, S(2)))
 
-        box = self._card(f)
-        box.grid(row=2, column=0, sticky="nsew")
-        cols = ("name", "status", "api_start", "det_start", "det_end", "dur", "basis", "notified")
-        self.hist_tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
-        heads = {
-            "name": ("主播", 90), "status": ("状态", 58), "api_start": ("接口开播", 138),
-            "det_start": ("检测开播", 138), "det_end": ("确认下播", 138), "dur": ("直播时长", 74),
-            "basis": ("时长依据", 82), "notified": ("已通知", 56),
-        }
-        for k, (t, w) in heads.items():
-            self.hist_tree.heading(k, text=t)
-            self.hist_tree.column(k, width=w, anchor="w" if k == "name" else "center", stretch=False)
-        self._fit_tree_columns(self.hist_tree,
-                               [v[1] for v in heads.values()],
-                               [2, 1, 2, 2, 2, 1.5, 1.5, 1])
-        sb = ttk.Scrollbar(box, orient="vertical", command=self.hist_tree.yview)
-        self.hist_tree.configure(yscrollcommand=sb.set)
-        self.hist_tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
-        sb.pack(side="right", fill="y", pady=8, padx=(0, 8))
-        self.hist_empty = self._empty_state(
-            box, "还没有直播历史记录",
-            "程序会自动记录每次实际监测到的开播场次，无需手动添加",
-        )
-        self.hist_empty.place(relx=0.5, rely=0.45, anchor="center")
+        cols = [
+            {"key": "name", "title": "主播 / 直播标题", "flex": 2.4, "min": 196},
+            {"key": "status", "title": "状态", "fixed": 92},
+            {"key": "start", "title": "接口开播 / 检测时间", "flex": 1.5, "min": 180},
+            {"key": "end", "title": "确认下播时间", "flex": 1.4, "min": 168},
+            {"key": "dur", "title": "直播时长 / 依据", "flex": 1.0, "min": 122},
+            {"key": "push", "title": "开播推送", "fixed": 88},
+        ]
+        self.hist_table = uk.DataTable(table_wrap, cols, self._render_history_row,
+                                       row_height=62, page_size=25, on_double=self._open_hist_row)
+        self.hist_table.set_key_fn(lambda r, i: r.get("session_key") or str(i))
+        self.hist_table.set_empty_text("还没有直播历史记录", "程序运行期间监测到的开播场次会自动记录在这里")
+        self.hist_table.pack(fill="both", expand=True)
+        self.hist_table.on_select = lambda key: None
 
-        self.hist_count_lbl = ctk.CTkLabel(f, text="", font=T_MUTED, text_color=C_MUTED)
-        self.hist_count_lbl.grid(row=3, column=0, sticky="w", pady=(8, 0))
-        self._init_style()
+        tk.Label(f, text="仅记录程序运行期间实际监测到的场次，不伪造未监控期间历史；「接口开播」为 B 站返回的开播时间，「检测」为本机首次发现时间。双击行打开直播间。",
+                 font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w").pack(
+            fill="x", padx=(S(28), S(28)), pady=(0, S(12)))
         return f
 
+    def _render_history_row(self, rf, r, cells):
+        bg = uk.parent_bg(cells[0])
+        live = r["end_detected_ts"] is None
+        name = r.get("name") or str(r.get("uid", ""))
+        title = r.get("title") or "（无标题）"
+        # 1. 主播 + 标题
+        c0 = cells[0]
+        uk.cell_label(c0, name, 12.5, "medium", fg_key="text", x=12, y=10, relheight=20)
+        lbl_t = uk.cell_label(c0, title, 12, "regular", fg_key="text2", x=12, y=32, relheight=20)
+        uk.Tooltip(lbl_t, f"{name}：{title}")
+
+        # 2. 状态（小圆点 + 状态小字，直播中不整行染色）
+        c1 = cells[1]
+        dot = StatusDot(c1, C("green_dot") if live else C("gray_dot"), size=7, bg=bg)
+        dot.place(x=S(11), y=S(23), width=S(15), height=S(16))
+        tk.Label(c1, text="直播中" if live else "已下播", font=F(12, "medium" if live else "regular"),
+                 bg=bg, fg=C("green") if live else C("text3"), anchor="w", bd=0).place(
+            x=S(28), y=0, relheight=1.0)
+
+        # 3. 接口开播 / 检测时间
+        c2 = cells[2]
+        api_txt = short_ts(r.get("api_start_ts")) if r.get("api_start_ts") else "无接口时间"
+        uk.cell_label(c2, api_txt, 12.5, "regular", mono=bool(r.get("api_start_ts")),
+                      fg_key="text", x=12, y=10, relheight=20)
+        uk.cell_label(c2, f"检测 {short_ts(r.get('first_detected_ts'))}", 11.5,
+                      fg_key="text3", x=12, y=32, relheight=20)
+
+        # 4. 确认下播 / 最后心跳
+        c3 = cells[3]
+        if live:
+            uk.cell_label(c3, "进行中…", 12, fg_key="text2", x=12, y=10, relheight=20)
+        else:
+            uk.cell_label(c3, short_ts(r.get("end_detected_ts")), 12.5, "regular", mono=True,
+                          fg_key="text", x=12, y=10, relheight=20)
+        ls_ts = r.get("last_seen_live_ts")
+        hb = f"心跳 {time.strftime('%H:%M:%S', time.localtime(ls_ts))}" if ls_ts else "—"
+        uk.cell_label(c3, hb, 11.5, mono=False, fg_key="text3", x=12, y=32, relheight=20)
+
+        # 5. 时长 + 依据
+        c4 = cells[4]
+        dur = now_dur(r.get("api_start_ts") or r.get("first_detected_ts")) if live else fmt_dur(r.get("duration_sec"))
+        uk.cell_label(c4, dur, 12.5, "regular", mono=True, fg_key="text", x=12, y=10, relheight=20)
+        basis = "接口时间" if r.get("duration_basis") == "api" else "检测时间"
+        uk.cell_label(c4, basis, 11.5, fg_key="text3", x=12, y=32, relheight=20)
+
+        # 6. 推送状态
+        c5 = cells[5]
+        notified = bool(r.get("notified"))
+        dot2 = StatusDot(c5, C("green_dot") if notified else C("gray_dot"), size=6, bg=bg)
+        dot2.place(x=S(10), y=S(23), width=S(14), height=S(16))
+        tk.Label(c5, text="已通知" if notified else "未推送", font=F(11.5), bg=bg,
+                 fg=C("text2") if notified else C("text3"), anchor="w", bd=0).place(
+            x=S(25), y=0, relheight=1.0)
+
     def _set_hist_today(self, days_ago: int):
-        self.hist_date_entry.delete(0, "end")
-        self.hist_date_entry.insert(0, time.strftime("%Y-%m-%d", time.localtime(time.time() - days_ago * 86400)))
+        self.hist_date_entry.set(time.strftime("%Y-%m-%d", time.localtime(time.time() - days_ago * 86400)))
         self._refresh_history(True)
 
     def _clear_hist_date(self):
-        self.hist_date_entry.delete(0, "end")
+        self.hist_date_entry.set("")
         self._refresh_history(True)
 
     def _selected_hist_uid(self):
-        v = self.hist_anchor_menu.get()
-        return self._history_filter_map.get(v)
+        return self._history_filter_map.get(self.hist_anchor_menu.get())
 
     def _refresh_history(self, force: bool = False):
         anchors = self.db.list_anchors()
@@ -1190,136 +1751,160 @@ class MonitorGUI:
         uid = self._selected_hist_uid()
         date_s = self.hist_date_entry.get().strip() or None
         rows = self.db.list_sessions(uid=uid, date_str=date_s)
-        sig = (tuple((r["session_key"], r["title"], r["end_detected_ts"], r["notified"], int(time.time() // 60) if r["end_detected_ts"] is None else 0) for r in rows), self._is_dark())
+        sig = (uid, date_s, tuple((r["session_key"], r["title"], r["end_detected_ts"], r["notified"],
+                                   int(time.time() // 60) if r["end_detected_ts"] is None else 0) for r in rows),
+               self._is_dark_eff)
         if not force and sig == self._last_history_sig:
             return
         self._last_history_sig = sig
-        for it in self.hist_tree.get_children():
-            self.hist_tree.delete(it)
-        for idx, r in enumerate(rows):
-            if r["end_detected_ts"] is not None:
-                dur = fmt_dur(r["duration_sec"])
-            else:
-                dur = now_dur(r["api_start_ts"] or r["first_detected_ts"])
-            tags = ("odd",) if idx % 2 else ()
-            if r["end_detected_ts"] is None:
-                tags = tags + ("live",)
-            self.hist_tree.insert("", "end", tags=tags, values=(
-                r["name"], "直播中" if r["end_detected_ts"] is None else "已下播",
-                _short_ts(r["api_start_ts"]) if r["api_start_ts"] else "无（按检测）",
-                _short_ts(r["first_detected_ts"]), _short_ts(r["end_detected_ts"]),
-                dur, "接口时间" if r["duration_basis"] == "api" else "检测时间",
-                "是" if r["notified"] else "否",
-            ))
-        if rows:
-            self.hist_empty.place_forget()
-        else:
-            self.hist_empty.place(relx=0.5, rely=0.45, anchor="center")
-        self.hist_count_lbl.configure(text=f"共显示 {len(rows)} 条场次记录")
+        self.hist_table.set_rows(rows, keep_page=True)
+
+    def _open_hist_row(self, key):
+        for r in self.hist_table.rows:
+            if (r.get("session_key") or "") == key:
+                self._open_live_room(r.get("room_id"), r.get("uid"))
+                return
 
     def _export_history_csv(self):
         uid = self._selected_hist_uid()
         date_s = self.hist_date_entry.get().strip() or None
         default_name = f"直播历史_{date_s or '全部'}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         path = filedialog.asksaveasfilename(
-            initialdir=self.paths["export_dir"], initialfile=default_name,
+            parent=self.root, initialdir=self.paths["export_dir"], initialfile=default_name,
             defaultextension=".csv", filetypes=[("CSV 文件", "*.csv")],
         )
         if not path:
             return
-        n = self.db.export_sessions_csv(path, uid=uid, date_str=date_s)
-        messagebox.showinfo("导出成功", f"已导出 {n} 条直播历史到：\n{path}")
+        try:
+            n = self.db.export_sessions_csv(path, uid=uid, date_str=date_s)
+            self._info_modal("导出成功", f"已导出 {n} 条直播历史记录到：\n{path}")
+        except Exception as e:
+            self._info_modal("导出失败", str(e))
 
-    # ---------------- 4. 推送记录 ----------------
+    # ==================== 4. 推送记录 ====================
     def _build_pushes_page(self):
-        f = ctk.CTkFrame(self.container, fg_color="transparent")
-        f.grid_rowconfigure(1, weight=1)
-        f.grid_columnconfigure(0, weight=1)
+        f = tk.Frame(self.page_container, bg=C("surface"))
+        bar = tk.Frame(f, bg=C("surface"))
+        bar.pack(fill="x", padx=(S(28), S(28)), pady=(S(18), S(10)))
 
-        bar = self._card(f)
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        inner = ctk.CTkFrame(bar, fg_color="transparent")
-        inner.pack(fill="x", padx=16, pady=12)
-        self.push_only_failed = tk.BooleanVar(value=False)
-        ctk.CTkSwitch(inner, text="仅看失败 / 部分成功 / 重试中", variable=self.push_only_failed,
-                      font=T_FORM, command=lambda: self._refresh_pushes(True)).pack(side="left", padx=(0, 16))
-        self._btn(inner, "刷新", lambda: self._refresh_pushes(True), height=32, secondary=True).pack(side="left", padx=3)
-        self._btn(inner, "查看详情", self._show_selected_push_detail, height=32, secondary=True).pack(side="left", padx=3)
-        self._btn(inner, "重发全部失败", self._resend_all_failed, height=32, secondary=True).pack(side="right", padx=3)
-        self._btn(inner, "重发选中通知", self._resend_selected_push, primary=True, height=32).pack(side="right", padx=3)
+        self.push_only_failed_sw = uk.Switch(bar, value=False, command=lambda v: self._refresh_pushes(True))
+        self.push_only_failed_sw.pack(side="left", padx=(0, S(8)))
+        tk.Label(bar, text="仅看失败与重试中", font=F(12.5), bg=C("surface"), fg=C("text2"),
+                 anchor="w").pack(side="left")
 
-        box = self._card(f)
-        box.grid(row=1, column=0, sticky="nsew")
-        cols = ("time", "type", "name", "title", "status", "attempts", "msg")
-        self.push_tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
-        heads = {
-            "time": ("发送时间", 132), "type": ("类型", 60), "name": ("主播/来源", 96),
-            "title": ("通知标题", 200), "status": ("结果", 76), "attempts": ("尝试", 50),
-            "msg": ("结果说明 / 失败原因", 220),
-        }
-        for k, (t, w) in heads.items():
-            self.push_tree.heading(k, text=t)
-            self.push_tree.column(k, width=w, anchor="center" if k in ("type", "status", "attempts") else "w", stretch=False)
-        self._fit_tree_columns(self.push_tree,
-                               [v[1] for v in heads.values()],
-                               [2, 1, 1.4, 2.6, 1.2, 0.8, 3])
-        sb = ttk.Scrollbar(box, orient="vertical", command=self.push_tree.yview)
-        self.push_tree.configure(yscrollcommand=sb.set)
-        self.push_tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
-        sb.pack(side="right", fill="y", pady=8, padx=(0, 8))
-        self.push_tree.bind("<Double-1>", lambda e: self._show_selected_push_detail())
-        self.push_empty = self._empty_state(
-            box, "暂无推送记录",
-            "主播开播或点击「发送 Bark 测试通知」后，记录会显示在这里",
-        )
-        self.push_empty.place(relx=0.5, rely=0.45, anchor="center")
+        uk.IconButton(bar, "refresh", lambda: self._refresh_pushes(True), size=32, icon_size=15,
+                      tooltip="刷新列表").pack(side="right", padx=(S(4), 0))
+        self.push_resend_all_btn = uk.Button(bar, text="重发全部失败", kind="secondary",
+                                            height=32, font_size=12, command=self._resend_all_failed)
+        self.push_resend_all_btn.pack(side="right", padx=S(4))
+        self.push_detail_btn = uk.Button(bar, text="详情", kind="secondary", height=32,
+                                        font_size=12, command=self._show_selected_push_detail)
+        self.push_detail_btn.pack(side="right", padx=S(4))
+        self.push_resend_btn = uk.Button(bar, text="重发选中", kind="primary", height=32,
+                                        font_size=12, command=self._resend_selected_push)
+        self.push_resend_btn.pack(side="right", padx=S(4))
+        self.push_resend_btn.set(state="disabled")
+        self.push_detail_btn.set(state="disabled")
 
-        ctk.CTkLabel(
-            f, text="标记 [测试] 的为手动测试通知；模拟状态触发的通知也会标注来源。"
-                    "手动重发开播通知沿用同一通知 ID，不会在 iPhone 上重复叠加。",
-            font=T_MUTED, text_color=C_MUTED, anchor="w", wraplength=1080, justify="left",
-        ).grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self._init_style()
+        table_wrap = tk.Frame(f, bg=C("surface"))
+        table_wrap.pack(fill="both", expand=True, padx=(S(24), S(20)), pady=(0, S(2)))
+        cols = [
+            {"key": "time", "title": "时间", "fixed": 150},
+            {"key": "type", "title": "类型", "fixed": 82},
+            {"key": "title", "title": "通知标题与主播", "flex": 2.2, "min": 220},
+            {"key": "status", "title": "结果", "fixed": 106},
+            {"key": "detail", "title": "结果说明与尝试次数", "flex": 1.8, "min": 210},
+        ]
+        self.push_table = uk.DataTable(table_wrap, cols, self._render_push_row,
+                                       row_height=58, page_size=25, on_double=lambda key: self._show_selected_push_detail(key))
+        self.push_table.set_key_fn(lambda r, i: int(r["id"]))
+        self.push_table.set_empty_text("暂无推送记录", "主播开播或发送测试通知后，记录会显示在这里")
+        self.push_table.pack(fill="both", expand=True)
+        self.push_table.on_select = self._on_push_select
+
+        tk.Label(f, text="手动重发开播通知沿用同一通知 ID，不会在 iPhone 上重复叠加；双击任意一行可查看完整推送内容与返回结果。",
+                 font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w").pack(
+            fill="x", padx=(S(28), S(28)), pady=(0, S(12)))
         return f
 
-    def _refresh_pushes(self, force: bool = False):
-        only_fail = bool(self.push_only_failed.get())
-        rows = self.db.list_notifications(only_failed=only_fail, limit=500)
-        sig = (tuple((r["id"], r["status"], r["attempts"], r["last_error"], r["detail"]) for r in rows), self._is_dark())
-        if not force and sig == self._last_push_sig:
-            return
-        self._last_push_sig = sig
-        for it in self.push_tree.get_children():
-            self.push_tree.delete(it)
+    def _render_push_row(self, rf, r, cells):
+        bg = uk.parent_bg(cells[0])
         tmap = {"start": "开播", "offline": "下播", "title": "改标题", "test": "测试", "fault": "故障", "recovery": "恢复"}
-        smap = {"success": "成功", "partial": "部分成功", "failed": "失败", "retrying": "重试中", "pending": "待发送"}
-        for idx, r in enumerate(rows):
-            tag_txt = "[测试] " if r["type"] == "test" else ("[模拟] " if r["is_simulated"] else "")
-            tags = ("odd",) if idx % 2 else ()
-            if r["status"] in ("failed", "partial"):
-                tags = tags + ("failed",)
-            elif r["status"] == "success":
-                tags = tags + ("success",)
-            self.push_tree.insert("", "end", iid=str(r["id"]), tags=tags, values=(
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created_at"])),
-                tmap.get(r["type"], r["type"]), r["name"], tag_txt + r["title"],
-                smap.get(r["status"], r["status"]), f"{r['attempts']}/{r['max_attempts']}",
-                r["detail"] or r["last_error"] or ("已送达" if r["status"] == "success" else "-"),
-            ))
-        if rows:
-            self.push_empty.place_forget()
+        smap = {"success": ("成功", "green", "green_dot"), "partial": ("部分成功", "amber", "amber_dot"),
+                "failed": ("失败", "red", "red_dot"), "retrying": ("重试中", "amber", "amber_dot"),
+                "pending": ("待发送", "text2", "gray_dot")}
+        st_txt, st_col, dot_key = smap.get(r["status"], (r["status"], "text2", "gray_dot"))
+
+        uk.cell_label(cells[0], time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created_at"])),
+                      11.5, mono=True, fg_key="text2", x=12)
+
+        c1 = cells[1]
+        lbl_t = tk.Label(c1, text=tmap.get(r["type"], r["type"]), font=F(12), bg=bg, fg=C("text2"), anchor="w")
+        lbl_t.place(x=S(12), y=0, relheight=1.0)
+
+        tag = "测试 · " if r["type"] == "test" else ("模拟 · " if r["is_simulated"] else "")
+        title_txt = tag + (r.get("title") or "")
+        c2 = cells[2]
+        uk.cell_label(c2, title_txt, 12.5, "medium", fg_key="text", x=12, y=9, relheight=20)
+        sub2 = r.get("name") or "系统"
+        if r.get("group_name"):
+            sub2 += f"  ·  分组 {r['group_name']}"
+        lbl_sub = uk.cell_label(c2, sub2, 11.5, fg_key="text3", x=12, y=31, relheight=20)
+        uk.Tooltip(lbl_sub, sub2)
+
+        c3 = cells[3]
+        dot = StatusDot(c3, C(dot_key), size=7, bg=bg)
+        dot.place(x=S(10), y=S(21), width=S(15), height=S(16))
+        tk.Label(c3, text=st_txt, font=F(12, "medium" if st_col in ("red", "amber") else "regular"),
+                 bg=bg, fg=C(st_col) if st_col != "text2" else C("text2"), anchor="w", bd=0).place(
+            x=S(26), y=0, relheight=1.0)
+
+        c4 = cells[4]
+        detail = r.get("detail") or r.get("last_error") or ("已送达全部目标设备" if r["status"] == "success" else "—")
+        if r.get("last_error") and r.get("detail") and r["last_error"] not in detail:
+            detail = f"{detail} · {r['last_error']}"
+        lbl_d = uk.cell_label(c4, detail, 12, fg_key="red" if r["status"] == "failed" and r.get("last_error") else "text2",
+                              x=12, y=9, relheight=20)
+        uk.Tooltip(lbl_d, detail)
+        sub4 = f"尝试 {r['attempts']}/{r['max_attempts']}"
+        if r.get("manual_resends"):
+            sub4 += f"  ·  手动重发 {r['manual_resends']} 次"
+        if r.get("response_code"):
+            sub4 += f"  ·  HTTP {r['response_code']}"
+        uk.cell_label(c4, sub4, 11.5, fg_key="text3", x=12, y=31, relheight=20)
+
+    def _refresh_pushes(self, force: bool = False):
+        only_fail = bool(self.push_only_failed_sw.get())
+        rows = self.db.list_notifications(only_failed=only_fail, limit=500)
+        sig = (only_fail, tuple((r["id"], r["status"], r["attempts"], r["last_error"], r["detail"],
+                                 r.get("manual_resends")) for r in rows), self._is_dark_eff)
+        if self._push_sel_id is not None:
+            found = any(int(r["id"]) == int(self._push_sel_id) for r in rows)
+            self.push_table.selected_key = int(self._push_sel_id) if found else None
         else:
-            self.push_empty.place(relx=0.5, rely=0.45, anchor="center")
+            self.push_table.selected_key = None
+        if force or sig != self._last_push_sig or getattr(self, "_push_last_sel", None) != self.push_table.selected_key:
+            self._push_last_sel = self.push_table.selected_key
+            self._last_push_sig = sig
+            self.push_table.set_rows(rows, keep_page=True)
+        has_sel = self.push_table.selected_key is not None
+        self.push_resend_btn.set(state="normal" if has_sel else "disabled")
+        self.push_detail_btn.set(state="normal" if has_sel else "disabled")
+
+    def _on_push_select(self, key):
+        self._push_sel_id = int(key) if key is not None else None
+        self.push_resend_btn.set(state="normal" if self._push_sel_id else "disabled")
+        self.push_detail_btn.set(state="normal" if self._push_sel_id else "disabled")
 
     def _selected_push_id(self):
-        sel = self.push_tree.selection()
-        return int(sel[0]) if sel else None
+        return self._push_sel_id
 
     def _resend_selected_push(self):
         nid = self._selected_push_id()
         if not nid:
             return
-        self.db.retry_notification(nid, float(self.cfg.get("push_ttl_minutes", 15)) * 60, int(self.cfg.get("push_max_attempts", 4)))
+        self.db.retry_notification(nid, float(self.cfg.get("push_ttl_minutes", 15)) * 60,
+                                   int(self.cfg.get("push_max_attempts", 4)))
         self._last_push_sig = None
         self._refresh_pushes(True)
 
@@ -1333,320 +1918,420 @@ class MonitorGUI:
                 cnt += 1
         self._last_push_sig = None
         self._refresh_pushes(True)
-        messagebox.showinfo("重新发送", f"已将 {cnt} 条失败/部分成功通知加入重发队列（未配置密钥时将在密钥保存后发送）。")
+        self._info_modal("重新发送", f"已将 {cnt} 条失败/部分成功通知加入重发队列。")
 
-    def _show_selected_push_detail(self):
-        nid = self._selected_push_id()
+    def _show_selected_push_detail(self, key=None):
+        nid = int(key) if isinstance(key, (int, str)) and str(key).isdigit() else self._selected_push_id()
         if not nid:
             return
         n = self.db.get_notification(nid)
         if not n:
             return
-        win = ctk.CTkToplevel(self.root)
-        win.title(f"推送记录详情 #{nid}")
-        win.geometry("620x500")
-        win.transient(self.root)
-        txt = ctk.CTkTextbox(win, font=T_FORM, wrap="word")
-        txt.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+        m = uk.Modal(self, f"推送记录详情 #{nid}", width=620, height=520)
+        self._modals.append(m)
         info = (
-            f"时间：{fmt_ts(n['created_at'])}\n类型：{n['type']}    状态：{n['status']}    尝试次数：{n['attempts']}\n"
-            f"标题：{n['title']}\n跳转链接：{n['url']}\n分组：{n['group_name']}    铃声：{n['sound'] or '默认'}    级别：{n['level']}\n"
-            f"正文：\n{n['body']}\n\n设备结果摘要：{n['detail']}\n最近错误：{n['last_error'] or '无'}"
+            f"时间：{fmt_ts(n['created_at'])}      状态：{n['status']}      尝试：{n['attempts']}/{n['max_attempts']}\n"
+            f"类型：{n['type']}      分组：{n['group_name']}      级别：{n['level']}      铃声：{n['sound'] or '默认'}\n"
+            f"链接：{n['url'] or '—'}\n\n"
+            f"标题：{n['title']}\n\n正文：\n{n['body']}\n\n"
+            f"设备结果摘要：{n['detail'] or '—'}\n最近错误：{n['last_error'] or '无'}"
         )
+        txt = tk.Text(m.body, font=F(12), bg=C("subtle"), fg=C("text"), bd=0, highlightthickness=1,
+                      highlightbackground=C("border2"), wrap="word", padx=S(14), pady=S(12))
         txt.insert("1.0", info)
         txt.configure(state="disabled")
-        self._btn(win, "重新发送此通知", lambda: (self.db.retry_notification(nid, float(self.cfg.get("push_ttl_minutes", 15)) * 60, 4), win.destroy(), self._refresh_pushes(True)),
-                  primary=True, height=36).pack(pady=(0, 16))
+        txt.pack(fill="both", expand=True, padx=S(24), pady=(S(16), S(12)))
 
-    # ---------------- 5. 程序设置 ----------------
+        def resend():
+            self.db.retry_notification(nid, float(self.cfg.get("push_ttl_minutes", 15)) * 60,
+                                       int(self.cfg.get("push_max_attempts", 4)))
+            self._last_push_sig = None
+            self._close_modal(m)
+            self._refresh_pushes(True)
+        uk.Button(m.footer, text="关闭", kind="secondary", width=80, height=32,
+                  command=lambda: self._close_modal(m)).pack(side="right", padx=(0, S(20)), pady=S(13))
+        uk.Button(m.footer, text="重新发送此通知", kind="primary", width=132, height=32,
+                  command=resend).pack(side="right", padx=(0, S(8)), pady=S(13))
+
+    # ==================== 5. 程序设置 ====================
     def _build_settings_page(self):
-        f = ctk.CTkFrame(self.container, fg_color="transparent")
-        f.grid_rowconfigure(1, weight=1)
-        f.grid_columnconfigure(0, weight=1)
+        f = tk.Frame(self.page_container, bg=C("surface"))
 
-        top_bar = ctk.CTkFrame(f, fg_color="transparent")
-        top_bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        self.settings_save_msg = ctk.CTkLabel(top_bar, text="修改后请保存；Bark 密钥与自启开关即时生效",
-                                              font=T_MUTED, text_color=C_MUTED)
+        # 二级分类侧栏（DSH 设置页风格）
+        cat_bar = tk.Frame(f, bg=C("surface"), width=S(172))
+        cat_bar.pack(side="left", fill="y", padx=(S(24), S(8)), pady=(S(18), S(12)))
+        cat_bar.pack_propagate(False)
+        tk.Label(cat_bar, text="设置分类", font=F(11.5), bg=C("surface"), fg=C("text3"),
+                 anchor="w").pack(fill="x", padx=S(10), pady=(0, S(8)))
+        self.set_cat_buttons = {}
+        for key, label, icon in SET_CATS:
+            item = NavItem(cat_bar, icon, label, self._select_settings_cat, collapsed=False, height=38, font_size=12.5)
+            item.label_text = label
+            # NavItem 回调传 label，而我们需要 cat key -> 用自定义映射
+            item.unbind("<ButtonRelease-1>")
+            item.bind("<ButtonRelease-1>", lambda e, k=key: self._select_settings_cat(k))
+            # 显示名改为简短分类名（去掉 NavItem 里的文字重绘差异，直接以 key label）
+            item.label = label
+            item._redraw()
+            item.pack(fill="x", pady=S(2))
+            self.set_cat_buttons[key] = item
+
+        right_col = tk.Frame(f, bg=C("surface"))
+        right_col.pack(side="left", fill="both", expand=True, padx=(0, S(26)), pady=(S(18), S(12)))
+
+        top_bar = tk.Frame(right_col, bg=C("surface"))
+        top_bar.pack(fill="x", pady=(0, S(10)))
+        self.settings_save_msg = tk.Label(top_bar, text="修改后点击保存生效；Bark 密钥与自启开关即时生效",
+                                          font=F(11.5), bg=C("surface"), fg=C("text3"), anchor="w")
         self.settings_save_msg.pack(side="left")
-        self._btn(top_bar, "保存全部设置", self._save_settings, primary=True, height=34).pack(side="right")
+        self.set_save_btn = uk.Button(top_bar, text="保存全部设置", kind="primary", width=122, height=34,
+                                      font_size=12.5, command=self._save_settings)
+        self.set_save_btn.pack(side="right")
 
-        self.settings_scroll = ctk.CTkScrollableFrame(
-            f, fg_color="transparent", corner_radius=0,
-            scrollbar_button_color=C_BORDER, scrollbar_button_hover_color=C_BORDER_STRONG,
-        )
-        self.settings_scroll.grid(row=1, column=0, sticky="nsew")
-        self.settings_scroll.grid_columnconfigure(0, weight=1)
+        tk.Frame(right_col, bg=C("border2"), height=1).pack(fill="x")
 
-        self.set_num_entries = {}
-        self.set_switches = {}
+        self.settings_scroll = uk.SmoothScroll(right_col, bg=C("surface"), gutter=14)
+        self.settings_scroll.pack(fill="both", expand=True, pady=(S(4), 0))
+        self.set_sec_host = self.settings_scroll.inner
 
-        # --- 卡片 1：Bark 推送 ---
-        c1 = self._section_card(self.settings_scroll, "Bark 推送配置", "通过 iPhone 上的 Bark App 接收开播提醒")
-        c1.pack(fill="x", padx=2, pady=(0, 14))
-        self._setting_row(c1, "服务器地址", "使用官方 https://api.day.app；自建服务器请填写自己的地址",
-                          lambda r: self._entry_in(r, 360, lambda e: setattr(self, "set_bark_server", e)))
-        self._setting_row(c1, "通知附带主播头像", "推送消息中显示主播头像图标",
-                          lambda r: self._switch_in(r, True, lambda v: setattr(self, "set_bark_icon", v)))
-        self._setting_row(c1, "保存到 Bark 历史", "在 Bark App 中保留历史通知记录",
-                          lambda r: self._switch_in(r, True, lambda v: setattr(self, "set_bark_archive", v)), last=True)
-
-        # 设备密钥内嵌面板
-        key_card = ctk.CTkFrame(c1, fg_color=C_INNER, corner_radius=10, border_width=1, border_color=C_BORDER)
-        key_card.pack(fill="x", padx=20, pady=(0, 18))
-        self.key_store_hint = ctk.CTkLabel(key_card, text="", font=T_MUTED, text_color=C_MUTED,
-                                           anchor="w", wraplength=720, justify="left")
-        self.key_store_hint.pack(anchor="w", padx=14, pady=(12, 6))
-        self.key_list_frame = ctk.CTkFrame(key_card, fg_color="transparent")
-        self.key_list_frame.pack(fill="x", padx=10)
-        addk = ctk.CTkFrame(key_card, fg_color="transparent")
-        addk.pack(fill="x", padx=10, pady=(8, 4))
-        self.new_key_entry = ctk.CTkEntry(
-            addk, placeholder_text="粘贴 Bark App 中的设备密钥（可添加多台设备）",
-            height=34, font=T_FORM, show="*", border_width=1, border_color=C_BORDER_STRONG,
-        )
-        self.new_key_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self._btn(addk, "添加密钥", self._add_bark_key, primary=True, height=34).pack(side="left", padx=(0, 8))
-        self._btn(addk, "发送测试推送", self._send_test_bark, secondary=True, height=34).pack(side="left")
-        self.bark_test_hint = ctk.CTkLabel(key_card, text="", font=T_MUTED, text_color=C_MUTED,
-                                           anchor="w", wraplength=720, justify="left")
-        self.bark_test_hint.pack(anchor="w", padx=14, pady=(6, 12))
-
-        # --- 卡片 2：通知样式 ---
-        c2 = self._section_card(self.settings_scroll, "通知样式", "铃声、时效级别与分组方式")
-        c2.pack(fill="x", padx=2, pady=(0, 14))
-        self._setting_row(c2, "通知铃声", "留空使用 Bark 默认铃声，也可从常用列表中选择",
-                          lambda r: self._sound_controls(r))
-        self._setting_row(c2, "通知级别", "希望穿透专注模式时可选 timeSensitive 或 critical",
-                          lambda r: self._combobox_in(r, list(LEVEL_LABELS.values()), 250, lambda w: setattr(self, "set_level", w)))
-        self._setting_row(c2, "分组方式", "决定 iPhone 上通知按项目还是按主播归类",
-                          lambda r: self._combobox_in(r, list(GROUP_MODE_LABELS.values()), 240, lambda w: setattr(self, "set_group_mode", w)))
-        self._setting_row(c2, "分组名称", "Bark 通知中显示的分组标题",
-                          lambda r: self._entry_in(r, 240, lambda e: setattr(self, "set_group_name", e)), last=True)
-
-        # --- 卡片 3：检测与通知行为 ---
-        c3 = self._section_card(self.settings_scroll, "检测与通知行为", "间隔、补发窗口与各类提醒开关")
-        c3.pack(fill="x", padx=2, pady=(0, 14))
-        num_defs = [
-            ("interval_sec", "检测间隔", "每隔多少秒查询一次主播状态（秒）", 92),
-            ("catchup_window_minutes", "停机补发窗口", "重启时仍在播且在此窗口内开播才补发（分钟）", 92),
-            ("offline_confirm_count", "下播确认次数", "连续检测到非正式直播多少次才确认下播", 76),
-            ("min_renotify_minutes", "最短重推间隔", "避免短时间内反复开播造成刷屏（分钟）", 76),
-        ]
-        for i, (key, title, desc, w) in enumerate(num_defs):
-            self._setting_row(c3, title, desc,
-                              lambda r, width=w, k=key: self._num_in(r, width, k), last=False)
-
-        sw_defs = [
-            ("notify_offline", "下播通知", "主播结束直播时发送提醒"),
-            ("notify_title_change", "直播标题变更通知", "直播中更换标题时发送提醒"),
-            ("notify_on_first_add", "首次添加正在直播也推送", "添加时对方已在播则立即提醒"),
-            ("catchup_after_downtime", "停机期间新开播补发", "电脑关机期间新开且仍在播时补发一次"),
-            ("notify_fault", "持续异常故障提醒", "网络或接口持续异常时提醒（有限频）"),
-            ("notify_recovery", "异常恢复提醒", "故障恢复后发送一条恢复通知"),
-        ]
-        for k, title, desc in sw_defs:
-            self._setting_row(c3, title, desc,
-                              lambda r, key=k: self._switch_in(r, False, lambda v, kk=key: self.set_switches.__setitem__(kk, v)))
-
-        # --- 卡片 4：系统与维护 ---
-        c4 = self._section_card(self.settings_scroll, "系统与维护", "开机自启、日志与配置备份")
-        c4.pack(fill="x", padx=2, pady=(0, 24))
-        self._setting_row(c4, "开机 / 登录自启", "通过任务计划程序以静默无窗口方式启动后台监控",
-                          lambda r: self._autostart_switch_in(r))
-        self._setting_row(c4, "日志保留天数", "按天自动轮转清理，默认 14 天",
-                          lambda r: self._num_in(r, 76, None, "set_log_days", 14))
-        self._setting_row(c4, "外观主题", "跟随系统、始终浅色或始终深色",
-                          lambda r: self._combobox_in(r, list(THEME_LABELS.values()), 150, lambda w: setattr(self, "theme_seg", w),
-                                                      segmented=True))
-        io_row = ctk.CTkFrame(c4, fg_color="transparent")
-        io_row.pack(fill="x", padx=20, pady=(14, 18))
-        self._btn(io_row, "导入配置", self._import_config, secondary=True, height=32).pack(side="left", padx=(0, 8))
-        self._btn(io_row, "导出配置（不含密钥）", self._export_config_no_secret, secondary=True, height=32).pack(side="left", padx=(0, 8))
-        self._btn(io_row, "导出完整备份（含密钥）", self._export_config_with_secret, secondary=True, height=32).pack(side="left", padx=(0, 8))
-        self._btn(io_row, "刷新自启状态", self._refresh_autostart_state, secondary=True, height=32).pack(side="left")
-        self._divider(c4).pack(fill="x", padx=20)
+        self._active_set_controls = []
+        self._populate_settings_category()
+        self._refresh_nav_cat_active()
         return f
 
-    # 设置行控件工厂
-    def _entry_in(self, r, width, setter):
-        e = ctk.CTkEntry(r, width=width, height=34, font=T_FORM, corner_radius=8,
-                         border_width=1, border_color=C_BORDER_STRONG)
-        e.pack()
-        setter(e)
+    def _select_settings_cat(self, key: str):
+        if key not in dict((k, l) for k, l, _ in SET_CATS):
+            # 兼容传入 label 的情况
+            rev = {l: k for k, l, _ in SET_CATS}
+            key = rev.get(key, self._settings_cat)
+        if key == self._settings_cat and self._active_set_controls:
+            return
+        self._snapshot_settings_controls()
+        self._settings_cat = key
+        self.settings_scroll.scroll_to_top()
+        self._populate_settings_category()
+        self._refresh_nav_cat_active()
+        self._refresh_settings_meta(force=False)
 
-    def _num_in(self, r, width, key, attr=None, default=0):
-        e = ctk.CTkEntry(r, width=width, height=34, font=T_FORM, corner_radius=8,
-                         border_width=1, border_color=C_BORDER_STRONG, justify="center")
-        e.pack()
-        if key:
-            self.set_num_entries[key] = e
-        else:
-            setattr(self, attr, e)
+    def _refresh_nav_cat_active(self):
+        for k, item in getattr(self, "set_cat_buttons", {}).items():
+            item.set_active(k == self._settings_cat)
 
-    def _switch_in(self, r, default, setter):
-        var = tk.BooleanVar(value=default)
-        ctk.CTkSwitch(r, text="", variable=var, width=48, font=T_FORM,
-                      progress_color=C_PRIMARY).pack()
-        setter(var)
+    def _snapshot_settings_controls(self):
+        for key, widget, kind in getattr(self, "_active_set_controls", []):
+            try:
+                if not widget.winfo_exists():
+                    continue
+                val = widget.get()
+                self._settings_draft[key] = val
+            except Exception:
+                pass
 
-    def _combobox_in(self, r, values, width, setter, segmented=False):
-        if segmented:
-            w = _SegmentedControl(r, values, values[0],
-                                  lambda lbl: self.apply_theme(THEME_REV.get(lbl, "System")),
-                                  self._hex(C_TEXT), height=32)
-            w.pack()
-        else:
-            w = ctk.CTkOptionMenu(r, values=values, width=width, height=34, font=T_FORM,
-                                  corner_radius=8)
-            w.pack()
-        setter(w)
+    def _populate_settings_category(self):
+        for w in list(self.set_sec_host.winfo_children()):
+            w.destroy()
+        self._active_set_controls = []
+        self._settings_draft = {**self._settings_draft, **{k: self.cfg.get(k) for k in self.cfg.data if k not in self._settings_draft}}
+        b = self.set_sec_host
+        d = self._settings_draft
+        cat = self._settings_cat
 
-    def _sound_controls(self, r):
-        box = ctk.CTkFrame(r, fg_color="transparent")
-        box.pack()
-        self.set_sound = ctk.CTkEntry(box, width=150, height=34, placeholder_text="留空为默认",
-                                      font=T_FORM, border_width=1, border_color=C_BORDER_STRONG)
-        self.set_sound.pack(side="left", padx=(0, 8))
-        sound_menu = ctk.CTkOptionMenu(box, values=COMMON_SOUNDS, width=150, height=34, font=T_FORM,
-                                       command=lambda v: (self.set_sound.delete(0, "end"),
-                                                          self.set_sound.insert(0, "" if v.startswith("默认") else v)))
-        sound_menu.set("常用铃声选择")
-        sound_menu.pack(side="left")
+        def reg_entry(key, parent, width, placeholder="", numeric=False):
+            e = uk.Entry(parent, placeholder=placeholder, width=width, height=34, font_size=12.5,
+                         justify="center" if numeric else "left")
+            e.pack()
+            val = d.get(key, "")
+            if val is not None and str(val) != "":
+                e.set(str(val))
+            self._active_set_controls.append((key, e, "entry"))
+            return e
 
-    def _autostart_switch_in(self, r):
-        self.autostart_var = tk.BooleanVar(value=False)
-        self.autostart_sw = ctk.CTkSwitch(r, text="", variable=self.autostart_var, width=48,
-                                          progress_color=C_PRIMARY, command=self._toggle_autostart)
-        self.autostart_sw.pack()
+        def reg_switch(key, parent):
+            sw = uk.Switch(parent, value=bool(d.get(key, False)))
+            sw.pack(pady=S(4))
+            self._active_set_controls.append((key, sw, "switch"))
+            return sw
 
-    def _settings_loaded_once(self):
-        return hasattr(self, "_settings_initialised")
+        def reg_select(key, parent, labels: dict, rev: dict, width=230):
+            cur_label = labels.get(d.get(key), list(labels.values())[0])
+            ms = uk.MenuSelect(parent, list(labels.values()), default=cur_label, width=width, font_size=12)
+            ms.pack()
+            # 将 label 映射回配置值，读取时包装
+            holder = {"w": ms}
+            self._active_set_controls.append((key, _MappedValue(ms, rev), "mapped"))
+            return ms
 
-    def _populate_settings_values(self):
-        c = self.cfg.data
-        def set_entry(e, val):
-            e.delete(0, "end")
-            e.insert(0, str(val))
-        set_entry(self.set_bark_server, c.get("bark_server", ""))
-        set_entry(self.set_sound, c.get("bark_sound", ""))
-        self.set_level.set(LEVEL_LABELS.get(c.get("bark_level", "active"), LEVEL_LABELS["active"]))
-        self.set_group_mode.set(GROUP_MODE_LABELS.get(c.get("bark_group_mode", "app")))
-        set_entry(self.set_group_name, c.get("bark_group", "B站直播"))
-        self.set_bark_icon.set(bool(c.get("bark_icon", True)))
-        self.set_bark_archive.set(bool(c.get("bark_is_archive", True)))
-        for k, e in self.set_num_entries.items():
-            set_entry(e, c.get(k, 0))
-        for k, v in self.set_switches.items():
-            v.set(bool(c.get(k, False)))
-        set_entry(self.set_log_days, c.get("log_retention_days", 14))
-        self.theme_seg.set(THEME_LABELS.get(c.get("theme", "System"), "跟随系统"))
-        self._settings_initialised = True
-        self._refresh_key_list()
-        self._refresh_autostart_state()
+        if cat == "push":
+            tk.Label(b, text="Bark 推送", font=F(16, "medium"), bg=C("surface"), fg=C("text")).pack(anchor="w", pady=(S(8), S(2)))
+            tk.Label(b, text="通过 iPhone 上的 Bark App 接收开播提醒；密钥保存在系统凭据管理器，不写入配置文件。",
+                     font=F(12), bg=C("surface"), fg=C("text3")).pack(anchor="w", pady=(0, S(10)))
+            self._setting_row(b, "服务器地址", "官方为 https://api.day.app；自建 Bark 服务填写自己的地址",
+                              lambda r: reg_entry("bark_server", r, 280, "https://api.day.app"))
+
+            # 密钥面板
+            key_box = tk.Frame(b, bg=C("subtle"), bd=0)
+            key_box.pack(fill="x", pady=S(14))
+            inner_k = tk.Frame(key_box, bg=C("subtle"))
+            inner_k.pack(fill="x", padx=S(16), pady=S(12))
+            self.key_store_hint = tk.Label(inner_k, text="", font=F(11.5), bg=C("subtle"), fg=C("text2"),
+                                           anchor="w", wraplength=S(640), justify="left")
+            self.key_store_hint.pack(anchor="w")
+            self.key_list_frame = tk.Frame(inner_k, bg=C("subtle"))
+            self.key_list_frame.pack(fill="x", pady=(S(6), S(4)))
+            addk = tk.Frame(inner_k, bg=C("subtle"))
+            addk.pack(fill="x", pady=(S(6), S(4)))
+            self.new_key_entry = uk.Entry(addk, placeholder="粘贴 Bark App 设备密钥（支持多台设备）",
+                                          height=34, font_size=12.5)
+            self.new_key_entry.pack(side="left", fill="x", expand=True, padx=(0, S(8)))
+            uk.Button(addk, text="添加密钥", kind="primary", width=96, height=34, font_size=12,
+                      command=self._add_bark_key).pack(side="left", padx=(0, S(8)))
+            uk.Button(addk, text="发送测试推送", kind="secondary", width=110, height=34, font_size=12,
+                      command=self._send_test_bark).pack(side="left")
+            self.bark_test_hint = tk.Label(inner_k, text="", font=F(11.5), bg=C("subtle"), fg=C("text3"),
+                                           anchor="w", wraplength=S(640), justify="left")
+            self.bark_test_hint.pack(anchor="w", pady=(S(4), 0))
+            self._refresh_key_list()
+            self._setting_row(b, "通知附带主播头像", "推送消息中显示主播头像图标",
+                              lambda r: reg_switch("bark_icon", r))
+            self._setting_row(b, "保存到 Bark 历史", "在 Bark App 的历史记录里保留通知",
+                              lambda r: reg_switch("bark_is_archive", r), last=True)
+
+        elif cat == "style":
+            tk.Label(b, text="通知样式", font=F(16, "medium"), bg=C("surface"), fg=C("text")).pack(anchor="w", pady=(S(8), S(10)))
+
+            def sound_ctrl(r):
+                sb = tk.Frame(r, bg=C("surface"))
+                sb.pack()
+                self.set_sound = uk.Entry(sb, placeholder="留空为默认", width=150, height=34, font_size=12)
+                self.set_sound.pack(side="left", padx=(0, S(8)))
+                if d.get("bark_sound"):
+                    self.set_sound.set(d.get("bark_sound"))
+                self._active_set_controls.append(("bark_sound", self.set_sound, "entry"))
+                uk.MenuSelect(sb, COMMON_SOUNDS, default=COMMON_SOUNDS[0], width=172, font_size=12,
+                              command=lambda v: self.set_sound.set("" if v.startswith("默认") else v)).pack(side="left")
+            self._setting_row(b, "通知铃声", "留空使用 Bark 默认铃声，也可从常用列表选择", sound_ctrl)
+
+            def level_ctrl(r):
+                ms = uk.MenuSelect(r, list(LEVEL_LABELS.values()),
+                                   default=LEVEL_LABELS.get(d.get("bark_level"), LEVEL_LABELS["active"]),
+                                   width=250, font_size=12)
+                ms.pack()
+                self._active_set_controls.append(("bark_level", _MappedValue(ms, LEVEL_REV), "mapped"))
+            self._setting_row(b, "通知级别", "需要穿透专注模式时可选 timeSensitive 或 critical", level_ctrl)
+
+            def gm_ctrl(r):
+                ms = uk.MenuSelect(r, list(GROUP_MODE_LABELS.values()),
+                                   default=GROUP_MODE_LABELS.get(d.get("bark_group_mode"), GROUP_MODE_LABELS["app"]),
+                                   width=220, font_size=12)
+                ms.pack()
+                self._active_set_controls.append(("bark_group_mode", _MappedValue(ms, GROUP_MODE_REV), "mapped"))
+            self._setting_row(b, "分组方式", "决定 iPhone 上通知按项目还是按主播归类", gm_ctrl)
+            self._setting_row(b, "分组名称", "Bark 通知中显示的分组标题",
+                              lambda r: reg_entry("bark_group", r, 220), last=True)
+
+        elif cat == "monitor":
+            tk.Label(b, text="检测与通知行为", font=F(16, "medium"), bg=C("surface"), fg=C("text")).pack(anchor="w", pady=(S(8), S(2)))
+            tk.Label(b, text="数值项需为整数，保存时自动限制在合法范围内。",
+                     font=F(12), bg=C("surface"), fg=C("text3")).pack(anchor="w", pady=(0, S(8)))
+            num_defs = [
+                ("interval_sec", "检测间隔（秒）", "每隔多少秒查询一次主播状态（建议 20~60 秒）", 100),
+                ("catchup_window_minutes", "停机补发窗口（分钟）", "重启时仍在播且在此窗口内开播才补发", 100),
+                ("offline_confirm_count", "下播确认次数", "连续多少次检测到非正式直播才确认下播", 100),
+                ("min_renotify_minutes", "最短重推间隔（分钟）", "避免短时间内反复开播刷屏（0 为关闭）", 100),
+                ("fault_remind_interval_min", "故障提醒间隔（分钟）", "持续异常提醒的最小间隔", 100),
+            ]
+            for key, title, desc, w in num_defs:
+                self._setting_row(b, title, desc,
+                                  lambda r, k=key, ww=w: reg_entry(k, r, ww, numeric=True))
+            sw_defs = [
+                ("notify_offline", "下播通知", "主播结束直播时发送提醒"),
+                ("notify_title_change", "直播标题变更通知", "直播中更换标题时发送提醒"),
+                ("notify_on_first_add", "首次添加正在直播也推送", "添加时对方已在播则立即提醒"),
+                ("catchup_after_downtime", "停机期间新开播补发", "电脑关机期间新开且仍在播时补发一次"),
+                ("notify_fault", "持续异常故障提醒", "网络或接口持续异常时提醒（有限频）"),
+                ("notify_recovery", "异常恢复提醒", "故障恢复后发送一条恢复通知"),
+            ]
+            for idx, (key, title, desc) in enumerate(sw_defs):
+                self._setting_row(b, title, desc, lambda r, k=key: reg_switch(k, r), last=(idx == len(sw_defs) - 1))
+
+        elif cat == "system":
+            tk.Label(b, text="系统与外观", font=F(16, "medium"), bg=C("surface"), fg=C("text")).pack(anchor="w", pady=(S(8), S(10)))
+            self._setting_row(b, "开机 / 登录自启", "通过任务计划程序以静默无窗口方式启动后台监控",
+                              self._autostart_ctrl)
+
+            def theme_ctrl(r):
+                seg = uk.Segmented(r, list(THEME_LABELS.values()),
+                                   default=THEME_LABELS.get(d.get("theme") or self.cfg.get("theme", "System"), "跟随系统"),
+                                   height=32, font_size=12, command=self._set_theme_choice)
+                seg.pack()
+            self._setting_row(b, "外观主题", "选择后立即预览并保存（跟随系统读取 Windows 深色模式）", theme_ctrl)
+            self._setting_row(b, "日志保留天数", "按天自动轮转清理，默认 14 天",
+                              lambda r: reg_entry("log_retention_days", r, 100, numeric=True))
+
+            io_box = tk.Frame(b, bg=C("surface"))
+            io_box.pack(fill="x", pady=(S(20), S(10)))
+            uk.Button(io_box, text="导入配置", kind="secondary", height=32, font_size=12,
+                      command=self._import_config).pack(side="left", padx=(0, S(8)))
+            uk.Button(io_box, text="导出配置（不含密钥）", kind="secondary", height=32, font_size=12,
+                      command=self._export_config_no_secret).pack(side="left", padx=(0, S(8)))
+            uk.Button(io_box, text="导出完整备份（含密钥）", kind="secondary", height=32, font_size=12,
+                      command=self._export_config_with_secret).pack(side="left")
+
+    def _autostart_ctrl(self, r):
+        self.autostart_sw = uk.Switch(r, value=False, command=lambda v: self._toggle_autostart(v))
+        self.autostart_sw.pack(pady=S(4))
+        self._autostart_loaded = False
+
+    def _set_theme_choice(self, label: str):
+        code = THEME_REV.get(label, "System")
+        self._snapshot_settings_controls()
+        self._settings_draft["theme"] = code
+        self.apply_theme(code, persist=True)
 
     def _refresh_settings_meta(self, force: bool):
-        if force or not self._settings_loaded_once():
-            self._populate_settings_values()
-        self.key_store_hint.configure(
-            text=f"密钥存储方式：Windows 凭据管理器（后端 {self.secrets.backend}），明文不会写入 config.json。已配置 {len(self.secrets.get_keys())} 台设备。"
-        )
+        # 密钥提示与自启状态只在对应分类存在时刷新；不覆盖未保存的表单编辑
+        if hasattr(self, "key_store_hint") and self.key_store_hint.winfo_exists():
+            try:
+                backend_name = "Windows 凭据管理器" if getattr(self.secrets, "backend", "") == "credential_manager" else "本机加密文件（DPAPI）"
+                self.key_store_hint.configure(
+                    text=f"密钥存储：{backend_name} · 当前已配置 {len(self.secrets.get_keys())} 台设备。明文绝不写入 config.json。")
+            except Exception:
+                pass
+        if getattr(self, "_autostart_loaded", False) is False and hasattr(self, "autostart_sw") and self.autostart_sw.winfo_exists():
+            self._autostart_loaded = True
+            self._refresh_autostart_state()
 
     def _refresh_key_list(self):
+        if not hasattr(self, "key_list_frame") or not self.key_list_frame.winfo_exists():
+            return
         for w in list(self.key_list_frame.winfo_children()):
             w.destroy()
         keys = self.secrets.get_keys()
+        bg = C("subtle")
         if not keys:
-            ctk.CTkLabel(self.key_list_frame, text="尚未添加 Bark 密钥", font=T_MUTED,
-                         text_color=C_MUTED, anchor="w").pack(anchor="w", pady=2)
+            tk.Label(self.key_list_frame, text="尚未添加 Bark 密钥", font=F(11.5),
+                     bg=bg, fg=C("text3"), anchor="w").pack(anchor="w", pady=S(2))
             return
         for idx, k in enumerate(keys):
-            row = ctk.CTkFrame(self.key_list_frame, fg_color="transparent")
-            row.pack(fill="x", pady=2)
-            ctk.CTkLabel(row, text=f"设备 {idx + 1}：{key_label(k)}", font=T_FORM,
-                         text_color=C_TEXT).pack(side="left")
-            self._btn(row, "移除", lambda i=idx: self._remove_bark_key(i), width=64, height=26).pack(side="right")
+            r = tk.Frame(self.key_list_frame, bg=bg)
+            r.pack(fill="x", pady=S(3))
+            tk.Label(r, text=f"设备 {idx + 1}   ·   {key_label(k)}", font=F(12, mono=True),
+                     bg=bg, fg=C("text"), anchor="w").pack(side="left")
+            uk.Button(r, text="移除", kind="ghost", width=60, height=26, font_size=11.5,
+                      command=lambda i=idx: self._remove_bark_key(i)).pack(side="right")
 
     def _add_bark_key(self):
         k = self.new_key_entry.get().strip()
         if not k:
             return
         if len(k) < 8:
-            self.bark_test_hint.configure(text="该 Key 看起来太短，请检查是否完整复制", text_color=self._hex(C_DANGER))
+            self.bark_test_hint.configure(text="该 Key 看起来太短，请检查是否完整复制", fg=C("red"))
             return
         self.secrets.add_key(k)
-        self.new_key_entry.delete(0, "end")
+        self.new_key_entry.set("")
         self._refresh_key_list()
-        self.bark_test_hint.configure(text=f"已安全保存密钥（{key_label(k)}）", text_color=self._hex(C_SUCCESS))
+        self.bark_test_hint.configure(text=f"已安全保存密钥（{key_label(k)}）", fg=C("green"))
+        self._refresh_settings_meta(True)
 
     def _remove_bark_key(self, index: int):
         self.secrets.remove_key(index)
         self._refresh_key_list()
+        self._refresh_settings_meta(True)
+
+    def _current_bark_server_val(self):
+        try:
+            if hasattr(self, "set_bark_server") and self.set_bark_server.winfo_exists():
+                return self.set_bark_server.get().strip().rstrip("/") or "https://api.day.app"
+        except Exception:
+            pass
+        # set_bark_server 可能只存在于 Bark 推送分类控件列表中
+        for key, w, _ in getattr(self, "_active_set_controls", []):
+            if key == "bark_server":
+                try:
+                    return w.get().strip().rstrip("/") or "https://api.day.app"
+                except Exception:
+                    pass
+        return str(self.cfg.get("bark_server", "https://api.day.app")).rstrip("/")
 
     def _send_test_bark(self):
+        target_lbl = None
+        if self._current_page == "程序设置" and hasattr(self, "bark_test_hint") and self.bark_test_hint.winfo_exists():
+            target_lbl = self.bark_test_hint
+        elif hasattr(self, "ov_op_hint") and self.ov_op_hint.winfo_exists():
+            target_lbl = self.ov_op_hint
+
         if not self.secrets.get_keys():
-            msg = "尚未添加 Bark 密钥，请先在「程序设置」中添加后再测试。"
-            if self._current_page == "程序设置":
-                self.bark_test_hint.configure(text=msg, text_color=self._hex(C_DANGER))
+            msg = "尚未添加 Bark 密钥，请先在「程序设置 → Bark 推送」中添加后再测试。"
+            if target_lbl is not None:
+                target_lbl.configure(text=msg, fg=C("red"))
             else:
-                self.ov_op_hint.configure(text=msg, text_color=self._hex(C_DANGER))
-                messagebox.showwarning("Bark 测试", msg)
+                self._info_modal("Bark 测试", msg)
             return
-        self.engine.cfg.save({"bark_server": self._current_bark_server_val()})
+        try:
+            self.cfg.save({"bark_server": self._current_bark_server_val()})
+        except Exception:
+            pass
         nid = self.engine.send_test_bark()
-        hint = "测试通知已加入发送队列，正在等待发送结果…"
-        if self._current_page == "程序设置":
-            self.bark_test_hint.configure(text=hint, text_color=self._hex(C_MUTED))
-        else:
-            self.ov_op_hint.configure(text=hint, text_color=self._hex(C_MUTED))
+        if target_lbl is not None:
+            target_lbl.configure(text="测试通知已加入发送队列，正在等待真实发送结果…", fg=C("text3"))
         deadline = time.time() + 25
+
         def _poll():
+            if self._destroyed:
+                return
             n = self.db.get_notification(nid)
             if n and n["status"] in ("success", "failed", "partial"):
-                txt = f"真实推送测试成功：已送达 {n['detail']}（请查看 iPhone 通知）" if n["status"] == "success" else f"推送未完全成功（{n['status']}）：{n['last_error'] or n['detail']}"
-                color = self._hex(C_SUCCESS) if n["status"] == "success" else self._hex(C_DANGER)
-                if self._current_page == "程序设置":
-                    self.bark_test_hint.configure(text=txt, text_color=color)
-                else:
-                    self.ov_op_hint.configure(text=txt, text_color=color)
+                txt = (f"真实推送测试成功：{n['detail'] or '已送达'}（请查看 iPhone 通知）"
+                       if n["status"] == "success" else f"推送未完全成功（{n['status']}）：{n['last_error'] or n['detail']}")
+                col = C("green") if n["status"] == "success" else C("red")
+                lbl = target_lbl if target_lbl is not None and target_lbl.winfo_exists() else None
+                if lbl is not None:
+                    lbl.configure(text=txt, fg=col)
                 return
             if time.time() < deadline and self._visible:
                 self.root.after(1200, _poll)
         self.root.after(1200, _poll)
 
-    def _current_bark_server_val(self):
-        try:
-            s = self.set_bark_server.get().strip().rstrip("/")
-            return s or "https://api.day.app"
-        except Exception:
-            return self.cfg.get("bark_server", "https://api.day.app")
-
     def _save_settings(self):
+        self._snapshot_settings_controls()
+        d = dict(self._settings_draft)
         updates = {
-            "bark_server": self._current_bark_server_val(),
-            "bark_sound": self.set_sound.get().strip(),
-            "bark_level": LEVEL_REV.get(self.set_level.get(), "active"),
-            "bark_group": self.set_group_name.get().strip() or "B站直播",
-            "bark_group_mode": GROUP_MODE_REV.get(self.set_group_mode.get(), "app"),
-            "bark_icon": bool(self.set_bark_icon.get()),
-            "bark_is_archive": bool(self.set_bark_archive.get()),
-            "log_retention_days": int(self.set_log_days.get() or 14) if str(self.set_log_days.get()).isdigit() else 14,
+            "bark_server": str(d.get("bark_server") or "https://api.day.app").strip().rstrip("/") or "https://api.day.app",
+            "bark_sound": str(d.get("bark_sound") or "").strip(),
+            "bark_level": str(d.get("bark_level") or "active"),
+            "bark_group": str(d.get("bark_group") or "B站直播").strip() or "B站直播",
+            "bark_group_mode": str(d.get("bark_group_mode") or "app"),
+            "bark_icon": bool(d.get("bark_icon", True)),
+            "bark_is_archive": bool(d.get("bark_is_archive", True)),
         }
-        for k, e in self.set_num_entries.items():
+        for k in ("interval_sec", "catchup_window_minutes", "offline_confirm_count", "min_renotify_minutes",
+                  "fault_remind_interval_min", "log_retention_days"):
             try:
-                updates[k] = int(e.get().strip())
-            except ValueError:
+                updates[k] = int(str(d.get(k)).strip())
+            except (TypeError, ValueError):
                 pass
-        for k, var in self.set_switches.items():
-            updates[k] = bool(var.get())
-        self.cfg.save(updates)
-        self.engine.request_check_now()
-        self.settings_save_msg.configure(text="设置已保存并即时生效 ✓", text_color=self._hex(C_SUCCESS))
-        self.root.after(3500, lambda: self.settings_save_msg.configure(text=""))
+        for k in ("notify_offline", "notify_title_change", "notify_on_first_add", "catchup_after_downtime",
+                  "notify_fault", "notify_recovery"):
+            if k in d:
+                updates[k] = bool(d[k])
+        try:
+            self.cfg.save(updates)
+            self._settings_draft.update(self.cfg.data)
+            self.engine.request_check_now()
+            self._settings_save_feedback("设置已保存并即时生效 ✓", True)
+        except Exception as e:
+            self._settings_save_feedback(f"保存失败：{e}", False)
 
-    def _toggle_autostart(self):
-        want = bool(self.autostart_var.get())
-        self.autostart_sw.configure(state="disabled")
+    def _settings_save_feedback(self, msg: str, ok: bool):
+        if hasattr(self, "settings_save_msg") and self.settings_save_msg.winfo_exists():
+            self.settings_save_msg.configure(text=msg, fg=C("green") if ok else C("red"))
+            self.root.after(4200, lambda: (
+                self.settings_save_msg.winfo_exists() and
+                self.settings_save_msg.configure(text="修改后点击保存生效；Bark 密钥与自启开关即时生效", fg=C("text3"))))
+
+    def _toggle_autostart(self, want: bool):
+        want = bool(want)
+
         def _work():
             from app.paths import ensure_dirs
             paths = ensure_dirs(self.paths["home"])
@@ -1655,33 +2340,34 @@ class MonitorGUI:
             if not os.path.exists(pythonw):
                 pythonw = sys.executable
             return autostart.set_enabled(want, paths, pythonw)
+
         def _done(res, err):
-            self.autostart_sw.configure(state="normal")
-            ok = (not err and res[0])
-            if not ok:
-                self.autostart_var.set(not want)
-                self.bark_test_hint.configure(text=f"自启设置失败：{err or (res[1] if res else '')}", text_color=self._hex(C_DANGER))
+            ok = (not err and bool(res and res[0]))
+            if hasattr(self, "autostart_sw") and self.autostart_sw.winfo_exists():
+                self.autostart_sw.set(want if ok else (not want), fire=False)
+            if ok:
+                self._settings_save_feedback(str(res[1]), True)
             else:
-                self.bark_test_hint.configure(text=res[1], text_color=self._hex(C_SUCCESS))
+                self._settings_save_feedback(f"自启设置失败：{err or (res[1] if res else '未知错误')}", False)
         self._run_async(_work, _done)
 
     def _refresh_autostart_state(self):
-        def _work():
-            return autostart.status()
         def _done(res, err):
-            self.autostart_var.set(bool(res and res.get("enabled")))
-        self._run_async(_work, _done)
+            if hasattr(self, "autostart_sw") and self.autostart_sw.winfo_exists() and res is not None:
+                self.autostart_sw.set(bool(res.get("enabled")), fire=False)
+        self._run_async(lambda: autostart.status(), _done)
 
     def _import_config(self):
-        p = filedialog.askopenfilename(filetypes=[("JSON 配置", "*.json")])
+        p = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON 配置", "*.json")])
         if not p:
             return
         ok, msg = self.cfg.import_from(p, self.secrets)
-        self._populate_settings_values()
+        self._settings_draft = dict(self.cfg.data)
+        self.apply_theme(self.cfg.get("theme", "System"))
         self._settings_save_feedback(msg, ok)
 
     def _export_config_no_secret(self):
-        p = filedialog.asksaveasfilename(initialdir=self.paths["export_dir"],
+        p = filedialog.asksaveasfilename(parent=self.root, initialdir=self.paths["export_dir"],
                                          initialfile=f"bili_live_monitor_config_{time.strftime('%Y%m%d')}.json",
                                          defaultextension=".json", filetypes=[("JSON", "*.json")])
         if p:
@@ -1689,40 +2375,62 @@ class MonitorGUI:
             self._settings_save_feedback("已导出配置（不包含 Bark 密钥）", True)
 
     def _export_config_with_secret(self):
-        if not messagebox.askyesno("敏感信息提醒", "完整备份会包含 Bark 设备密钥明文，请妥善保管导出文件，不要发给他人或上传公共仓库。确定继续？"):
-            return
-        p = filedialog.asksaveasfilename(initialdir=self.paths["export_dir"],
-                                         initialfile=f"bili_live_monitor_backup_{time.strftime('%Y%m%d')}.json",
-                                         defaultextension=".json", filetypes=[("JSON", "*.json")])
-        if p:
-            self.cfg.export_to(p, self.secrets, include_secrets=True)
-            self._settings_save_feedback("已导出完整备份（含密钥）", True)
-
-    def _settings_save_feedback(self, msg: str, ok: bool):
-        self.settings_save_msg.configure(text=msg, text_color=self._hex(C_SUCCESS) if ok else self._hex(C_DANGER))
+        def do_exp():
+            p = filedialog.asksaveasfilename(parent=self.root, initialdir=self.paths["export_dir"],
+                                             initialfile=f"bili_live_monitor_backup_{time.strftime('%Y%m%d')}.json",
+                                             defaultextension=".json", filetypes=[("JSON", "*.json")])
+            if p:
+                self.cfg.export_to(p, self.secrets, include_secrets=True)
+                self._settings_save_feedback("已导出完整备份（含密钥，请妥善保管）", True)
+        m = self._confirm_modal("敏感信息提醒", "完整备份会包含 Bark 设备密钥明文，请勿发给他人或上传公共仓库。确定继续？", do_exp)
+        # 将确认按钮文案保持「确定」即可（标题不含删除二字）
+        return m
 
     # ---------------- 顶部与通用动作 ----------------
     def _check_now(self):
         self.engine.request_check_now()
-        if self._current_page == "监控概览":
-            self.ov_op_hint.configure(text="已请求立即检测（正在后台执行）…", text_color=self._hex(C_MUTED))
-        self.root.after(800, lambda: self.refresh_current_page(force=True))
+        if hasattr(self, "ov_op_hint") and self.ov_op_hint.winfo_exists():
+            self.ov_op_hint.configure(text="已请求立即检测（正在后台执行）…", fg=C("text3"))
+        self.root.after(900, lambda: (not self._destroyed) and self.refresh_current_page(force=True))
 
     def _toggle_pause(self):
         self.engine.toggle_paused()
-        self._refresh_sidebar()
+        self.refresh_current_page(force=True)
 
     def _open_config_dir(self):
         os.startfile(self.paths["home"])
 
 
-def now_dur(start_ts: float) -> str:
-    return fmt_dur(max(0.0, time.time() - start_ts))
+class _MappedValue:
+    """让 MenuSelect 在 _snapshot_settings_controls 中返回配置枚举值而非显示文案。"""
+    def __init__(self, widget, rev: dict):
+        self._w = widget
+        self._rev = rev
+
+    def winfo_exists(self):
+        return self._w.winfo_exists()
+
+    def get(self):
+        val = self._w.get()
+        return self._rev.get(val, val)
 
 
-def _short_ts(ts) -> str:
-    """表格中省略年份，避免时间列被截断；无值时显示短横线。"""
-    try:
-        return time.strftime("%m-%d %H:%M:%S", time.localtime(float(ts))) if ts else "-"
-    except (TypeError, ValueError, OSError):
-        return "-"
+def icon_image_logo(bg_hex: str, fg_hex: str, px: int):
+    """顶栏小应用图标：圆角实色底 + 4 根声波柱。"""
+    k = 4
+    S_ = max(16, int(px)) * k
+    im = Image.new("RGBA", (S_, S_), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([0, 0, S_ - 1, S_ - 1], radius=int(S_ * 0.26), fill=bg_hex)
+    bars = [(-0.24, 0.22), (-0.08, 0.50), (0.08, 0.34), (0.24, 0.16)]
+    lw = max(2, int(S_ * 0.075))
+    for bx, h in bars:
+        x = S_ * (0.5 + bx)
+        half = S_ * h * 0.5
+        cy = S_ * 0.52
+        d.line([(x, cy - half), (x, cy + half)], fill=fg_hex, width=lw)
+    return im.resize((max(16, int(px)), max(16, int(px))), Image.LANCZOS)
+
+
+def paths_home(paths: dict) -> str:
+    return paths.get("home") or os.path.dirname(os.path.abspath(paths.get("db_path", ".")))
