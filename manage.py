@@ -158,10 +158,10 @@ def install(enable_autostart: bool = True):
     from app.icons import ensure_app_icon
     ensure_app_icon(os.path.join(ROOT, "app.ico"))
     if not os.path.exists(VENV_PYTHONW):
-        # 自动用系统 Python 3.10 创建独立虚拟环境并安装依赖
-        base_py = r"C:\Users\Tsing\AppData\Local\Programs\Python\Python310\python.exe"
-        if not os.path.exists(base_py):
-            base_py = "python"
+        # 自动寻找系统 Python 创建独立虚拟环境并安装依赖
+        import glob, shutil
+        candidates = sorted(glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python3*\python.exe")))
+        base_py = shutil.which("python") or (candidates[-1] if candidates else "python")
         subprocess.run([base_py, "-m", "venv", os.path.join(ROOT, ".venv")], check=True, creationflags=CREATE_NO_WINDOW)
         subprocess.run([VENV_PYTHON, "-m", "pip", "install", "-r", os.path.join(ROOT, "requirements.txt"),
                         "-i", "https://pypi.tuna.tsinghua.edu.cn/simple"], check=True, creationflags=CREATE_NO_WINDOW)

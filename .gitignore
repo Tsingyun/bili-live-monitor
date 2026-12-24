@@ -16,3 +16,6 @@ logs/
 # 测试产物与敏感配置
 tests/test_report.json
 tests/*.png
+
+# 本机部署验收记录（含本机路径与部署信息，不随开源仓库发布）
+交付报告.md

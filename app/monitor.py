@@ -274,7 +274,7 @@ class MonitorEngine:
             "dedupe_key": f"test:{uuid.uuid4().hex[:12]}",
             "title": title,
             "body": body,
-            "url": "https://live.bilibili.com/25788785",
+            "url": "https://live.bilibili.com/",
             "icon": "",
             "group_name": self._group_for(None),
             "level": self.cfg.get("bark_level", "active"),

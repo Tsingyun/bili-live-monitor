@@ -522,7 +522,7 @@ class MonitorGUI:
         add_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         row = ctk.CTkFrame(add_card, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(14, 4))
-        self.add_entry = ctk.CTkEntry(row, placeholder_text="输入 UID、直播间号、个人主页链接或直播间链接，如 1954091502 或 https://live.bilibili.com/25788785",
+        self.add_entry = ctk.CTkEntry(row, placeholder_text="输入 UID、直播间号、个人主页链接或直播间链接，如 123456 或 https://live.bilibili.com/123456",
                                      font=(FONT, 12), height=36)
         self.add_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.add_entry.bind("<Return>", lambda e: self._add_anchor())

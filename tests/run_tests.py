@@ -92,7 +92,12 @@ def make_anchor_info(uid=900001, name="模拟主播A", room_id=880001, st=0, tit
 # ================= 1. 真实 B 站接口 =================
 def case1_real_bili():
     bili = BiliClient(timeout=10)
-    uids = [1954091502, 672328094, 2, 179877838]
+    uids = [672328094, 2, 179877838]
+    extra = os.environ.get("BLM_TEST_UID", "").strip()
+    main_uid = uids[0]
+    if extra.isdigit() and int(extra) not in uids:
+        uids.append(int(extra))
+        main_uid = int(extra)
     res, failed = bili.get_status_by_uids(uids)
     assert not failed, f"批量查询存在失败: {failed}"
     assert len(res) == len(uids), f"返回数量不足: {len(res)}"
@@ -101,21 +106,21 @@ def case1_real_bili():
         assert info["uid"] == u and info["room_id"] > 0 and info["uname"], f"字段缺失: {info}"
         assert info["live_status"] in (0, 1, 2), f"未知状态码: {info}"
         assert info["face"].startswith("https://"), f"头像非 https: {info['face']}"
-    assert res[1954091502]["uname"] == "岁己SUI" and res[1954091502]["room_id"] == 25788785
+    main_room = res[main_uid]["room_id"]
 
     # 四种输入识别方式
-    r_uid = bili.resolve_input("1954091502")
-    assert r_uid["uid"] == 1954091502
-    r_room = bili.resolve_input("25788785")
-    assert r_room["uid"] == 1954091502 and r_room["room_id"] == 25788785, f"房间号识别异常: {r_room}"
-    r_space = bili.resolve_input("https://space.bilibili.com/1954091502")
-    assert r_space["uid"] == 1954091502
-    r_live = bili.resolve_input("https://live.bilibili.com/25788785")
-    assert r_live["uid"] == 1954091502 and r_live["room_id"] == 25788785
+    r_uid = bili.resolve_input(str(main_uid))
+    assert r_uid["uid"] == main_uid
+    r_room = bili.resolve_input(str(main_room))
+    assert r_room["uid"] == main_uid and r_room["room_id"] == main_room, f"房间号识别异常: {r_room}"
+    r_space = bili.resolve_input(f"https://space.bilibili.com/{main_uid}")
+    assert r_space["uid"] == main_uid
+    r_live = bili.resolve_input(f"https://live.bilibili.com/{main_room}")
+    assert r_live["uid"] == main_uid and r_live["room_id"] == main_room
 
     status_summary = {u: res[u]["live_status"] for u in uids}
-    return (f"真实批量接口 code=0，一次请求返回 {len(res)} 位主播状态（live_status 分布: {status_summary}，0未开播/2轮播均实测命中）；"
-            f"UID/房间号/空间链接/直播间链接四种添加方式全部正确解析为 UID 1954091502（岁己SUI，房间 25788785）。")
+    return (f"真实批量接口 code=0，一次请求返回 {len(res)} 位主播状态（live_status 分布: {status_summary}）；"
+            f"UID/房间号/空间链接/直播间链接四种添加方式全部正确解析为 UID {main_uid}（{res[main_uid]['uname']}，房间 {main_room}）。")
 
 
 # ================= 2. 多主播分批与单批失败隔离 =================
@@ -176,7 +181,7 @@ def case2_batch_isolation():
 # ================= 3. 真实 Bark 测试推送 =================
 def case3_real_bark():
     server, key = load_existing_bark_config()
-    assert key and len(key) >= 10, "未找到本机已有 Bark 密钥"
+    assert key and len(key) >= 10, "未配置真实 Bark 测试密钥：请设置环境变量 BLM_TEST_BARK_KEY"
     paths = make_env("case3_real_bark")
     cfg = ConfigManager(paths["config_path"])
     cfg.save({"bark_server": server, "bark_sound": "", "bark_level": "active"})
@@ -214,12 +219,12 @@ def case4_simulated_start():
         bc = BarkClient(timeout=3)
         engine = MonitorEngine(db, cfg, store, bark=bc)
         worker = PushWorker(db, cfg, store, bc)
-        ok, msg = engine.add_anchor_by_input("900001", resolved_info=make_anchor_info(900001, "岁己测试号", 258001, st=0, title="旧标题"))
+        ok, msg = engine.add_anchor_by_input("900001", resolved_info=make_anchor_info(900001, "测试主播号", 258001, st=0, title="旧标题"))
         assert ok, msg
 
         now = time.time()
         start_ts = now - 125
-        info = make_anchor_info(900001, "岁己测试号", 258001, st=1, title="今晚歌回：Rusty Lake!", start_ts=start_ts)
+        info = make_anchor_info(900001, "测试主播号", 258001, st=1, title="今晚歌回：Rusty Lake!", start_ts=start_ts)
         info["is_simulated"] = True
         summary = engine.tick(now=now, simulated_results=({900001: info}, {}))
         assert summary["notified_enqueued"] == 1, f"未入队开播通知: {summary}"
@@ -229,7 +234,7 @@ def case4_simulated_start():
         time.sleep(0.3)
         assert len(mock.received) == 1, f"模拟 Bark 服务端应收到 1 条，实际 {len(mock.received)}"
         body = mock.received[0]["json"]
-        assert body["title"] == "岁己测试号 开播啦！", body["title"]
+        assert body["title"] == "测试主播号 开播啦！", body["title"]
         assert "今晚歌回：Rusty Lake!" in body["body"] and "开播时间" in body["body"]
         assert body["url"] == "https://live.bilibili.com/258001"
         assert body["icon"] == info["face"]
@@ -240,7 +245,7 @@ def case4_simulated_start():
         assert db.get_anchor(900001)["session_notified"] == 1
         ARTIFACTS["case4_payload"] = {k: v for k, v in body.items() if k != "device_key"}
         db.close()
-        return f"模拟 0->1 开播正确触发通知并入队异步发送：标题《岁己测试号 开播啦！》、正文含标题与开播时间、跳转链接房间 258001、头像 icon、分组、铃声与级别参数均验证无误，DB 标记为模拟来源(is_simulated=1)。"
+        return f"模拟 0->1 开播正确触发通知并入队异步发送：标题《测试主播号 开播啦！》、正文含标题与开播时间、跳转链接房间 258001、头像 icon、分组、铃声与级别参数均验证无误，DB 标记为模拟来源(is_simulated=1)。"
     finally:
         mock.stop()
 
@@ -664,12 +669,14 @@ def ensure_test_instance():
     s.set_keys(["fake_test_key_local_only_123"])
     PROC_STATE["cred_target"] = cred_target
 
-    # 预置两个真实主播（岁己SUI + 嘉然），通知都发往本地 MockBark，不会打扰真实 iPhone
+    # 预置两位真实公开主播，通知都发往本地 MockBark，不会打扰真实 iPhone
     bili = BiliClient(timeout=10)
-    info_sui = bili.resolve_input("1954091502")
-    info_jr = bili.resolve_input("672328094")
+    test_uid = os.environ.get("BLM_TEST_UID", "").strip()
+    info_main = bili.resolve_input(test_uid if test_uid.isdigit() else "672328094")
+    other_uid = "179877838" if info_main["uid"] == 672328094 else "672328094"
+    info_jr = bili.resolve_input(other_uid)
     db = Database(os.path.join(home, "data", "bili_monitor.db"))
-    db.add_anchor(info_sui)
+    db.add_anchor(info_main)
     db.add_anchor(info_jr)
     for a in db.list_anchors():
         db.update_anchor(a["uid"], {"session_notified": 1})
@@ -1000,8 +1007,8 @@ def case15_resources():
     s = SecretStore(os.path.join(home, "data"), target=cred_target)
     s.set_keys(["fake_res_key_12345678"])
     db = Database(os.path.join(home, "data", "bili_monitor.db"))
-    db.add_anchor({"uid": 1954091502, "room_id": 25788785, "name": "岁己SUI", "uname": "岁己SUI", "face": "https://i0.hdslb.com/bfs/face/1c12188cc2d29df877d162efd0cfe5589341f320.jpg", "live_status": 0})
-    db.add_anchor({"uid": 672328094, "room_id": 22637261, "name": "嘉然今天吃什么", "uname": "嘉然今天吃什么", "face": "", "live_status": 2})
+    db.add_anchor({"uid": 672328094, "room_id": 22637261, "name": "测试主播A", "uname": "测试主播A", "face": "", "live_status": 0})
+    db.add_anchor({"uid": 2, "room_id": 1, "name": "测试主播B", "uname": "测试主播B", "face": "", "live_status": 2})
     for a in db.list_anchors():
         db.update_anchor(a["uid"], {"session_notified": 1})
     db.close()
@@ -1040,7 +1047,7 @@ def case15_resources():
             pass
         return resp
     bili.session.request = wrapped
-    bili.get_status_by_uids([1954091502, 672328094])
+    bili.get_status_by_uids([672328094, 2])
     per_req_net = stats["req_bytes"] + stats["resp_bytes"] + stats["calls"] * 600  # 加 600B HTTP/TLS 帧头估算
 
     # 测量 GUI 隐藏（纯后台托盘）65 秒

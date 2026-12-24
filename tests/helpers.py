@@ -182,15 +182,11 @@ def all_descendant_pids(root_pid: int, procs: list[dict]) -> list[int]:
 
 
 def load_existing_bark_config() -> tuple[str, str]:
-    env_path = r"C:\Users\Tsing\WorkBuddy\2026-06-28-01-11-29\weibo-monitor\.env"
-    kv = {}
-    with open(env_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, _, v = line.partition("=")
-            kv[k.strip()] = v.strip().strip('"').strip("'")
-    server = kv.get("BARK_SERVER") or "https://api.day.app"
-    key = kv.get("BARK_KEY") or ""
+    """读取真实 Bark 测试配置（仅来自环境变量，仓库中不放任何密钥）。
+
+    BLM_TEST_BARK_SERVER：Bark 服务器地址，默认 https://api.day.app
+    BLM_TEST_BARK_KEY：设备密钥；未提供时第 3 项真实推送测试会提示缺失。
+    """
+    server = (os.environ.get("BLM_TEST_BARK_SERVER") or "https://api.day.app").strip()
+    key = (os.environ.get("BLM_TEST_BARK_KEY") or "").strip().strip('"').strip("'")
     return server, key
