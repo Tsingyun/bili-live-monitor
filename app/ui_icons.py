@@ -125,7 +125,7 @@ def icon_image(name: str, color: str, px_size: int, stroke: float = 1.65) -> Ima
         d.polygon([P(3.5, 6), P(9.5, 6), P(11.5, 8.5), P(20.5, 8.5), P(20.5, 19), P(3.5, 19)], outline=c, width=w)
         line([(3.5, 6), (3.5, 19)])
 
-    out = im.resize((max(12, int(px_size)), max(12, int(px_size))), Image.LANCZOS)
+    out = im.convert("RGBa").resize((max(12, int(px_size)), max(12, int(px_size))), Image.Resampling.LANCZOS).convert("RGBA")
     if len(_CACHE) > 600:
         _CACHE.clear()
     _CACHE[key] = out

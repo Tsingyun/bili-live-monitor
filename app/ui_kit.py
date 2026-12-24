@@ -14,7 +14,8 @@ import queue
 import tkinter as tk
 import tkinter.font as tkfont
 
-from PIL import ImageTk
+from functools import lru_cache
+from PIL import Image, ImageDraw, ImageTk
 from .ui_icons import icon_image
 
 SCALE = 1.0
@@ -84,6 +85,143 @@ def parent_bg(widget) -> str:
         return C("surface")
 
 
+def _pil_hex_rgba(h: str, alpha: int = 255):
+    h = str(h or "#000000").lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(alpha))
+
+
+def _lerp_hex(c1: str, c2: str, t: float) -> str:
+    a = _pil_hex_rgba(c1)
+    b = _pil_hex_rgba(c2)
+    t = max(0.0, min(1.0, float(t)))
+    return "#%02x%02x%02x" % tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _pil_downsample(im, size):
+    """预乘 Alpha 后缩小再还原，避免透明区黑像素导致圆角边缘出现深色/白色毛边。"""
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    return im.convert("RGBa").resize((w, h), Image.Resampling.LANCZOS).convert("RGBA")
+
+
+@lru_cache(maxsize=768)
+def pil_rr(w, h, r, fill, outline=None, ow=1.0):
+    """4x 超采样抗锯齿圆角矩形（RGBA 透明底）。缓存纯 PIL 对象，不跨控件共享 Tcl PhotoImage。"""
+    w, h = max(1, int(round(w))), max(1, int(round(h)))
+    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+    if r < 0.8 and not outline:
+        return Image.new("RGBA", (w, h), _pil_hex_rgba(fill))
+    ss = 4
+    W, H = w * ss, h * ss
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im, "RGBA")
+    box = [0, 0, W - 1, H - 1]
+    if outline:
+        d.rounded_rectangle(box, radius=r * ss, fill=_pil_hex_rgba(fill),
+                            outline=_pil_hex_rgba(outline), width=max(1, int(round(float(ow) * ss))))
+    else:
+        d.rounded_rectangle(box, radius=r * ss, fill=_pil_hex_rgba(fill))
+    return _pil_downsample(im, (w, h))
+
+
+@lru_cache(maxsize=256)
+def pil_circle(d_px, color):
+    """8x 超采样抗锯齿正圆，用于小状态圆点。"""
+    d_px = max(2, int(round(d_px)))
+    ss = 8
+    S_ = d_px * ss
+    im = Image.new("RGBA", (S_, S_), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im, "RGBA")
+    d.ellipse([0, 0, S_ - 1, S_ - 1], fill=_pil_hex_rgba(color))
+    return _pil_downsample(im, (d_px, d_px))
+
+
+@lru_cache(maxsize=512)
+def pil_switch(w, h, t_pct, dark, primary, on_primary, thumb):
+    """开关轨道+滑块一体 4x 超采样渲染；t_pct 0(关)~100(开)，支持颜色与位置平滑插值。"""
+    w, h = max(4, int(round(w))), max(4, int(round(h)))
+    t = max(0.0, min(1.0, t_pct / 100.0))
+    ss = 4
+    im = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im, "RGBA")
+    # 逻辑外框 38x24：轨道占 x=1..37、y=2..22（宽 36、高 20 逻辑单位）
+    u_x = (w * ss) / 38.0
+    u_y = (h * ss) / 24.0
+    x0, x1 = 1.0 * u_x, 37.0 * u_x
+    y0, y1 = 2.0 * u_y, 22.0 * u_y
+    th = y1 - y0
+    u = th / 20.0
+    inset = 3.0 * u
+    kr = th / 2.0 - inset  # 滑块半径：轨道内上下各留 3 单位净空
+    cy = (y0 + y1) / 2.0
+    cx_off = x0 + inset + kr
+    cx_on = x1 - inset - kr
+    cx = cx_off + (cx_on - cx_off) * t
+
+    track_color = _lerp_hex(thumb, primary, t)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=th / 2.0, fill=_pil_hex_rgba(track_color))
+
+    # 滑块柔和投影（限制在轨道内部混合，alpha 不穿透轨道）
+    ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov, "RGBA")
+    od.ellipse([cx - kr, cy - kr + 0.55 * u, cx + kr, cy + kr + 0.55 * u], fill=(0, 0, 0, int(30 * (1.0 if dark else 0.75))))
+    im = Image.alpha_composite(im, ov)
+    d = ImageDraw.Draw(im, "RGBA")
+    off_knob = "#FFFFFF"
+    on_knob = on_primary
+    knob_color = _lerp_hex(off_knob, on_knob, t)
+    d.ellipse([cx - kr, cy - kr, cx + kr, cy + kr], fill=_pil_hex_rgba(knob_color))
+    return _pil_downsample(im, (w, h))
+
+
+def pil_surface_bg(w, h, r, fill):
+    """主画布左上圆角（仅左上 R 圆角，其余直角）4x 超采样抗锯齿底图。"""
+    w, h = max(2, int(w)), max(2, int(h))
+    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+    ss = 4
+    W, H = w * ss, h * ss
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    if r < 0.8:
+        return Image.new("RGBA", (w, h), _pil_hex_rgba(fill))
+    R = r * ss
+    pts = []
+    for i in range(65):
+        ang = math.radians(-90.0 - 90.0 * i / 64.0)
+        pts.extend([R + R * math.cos(ang), R + R * math.sin(ang)])
+    pts.extend([0, H, W, H, W, 0])
+    d = ImageDraw.Draw(im, "RGBA")
+    d.polygon(pts, fill=_pil_hex_rgba(fill))
+    return _pil_downsample(im, (w, h))
+
+
+def canvas_set_img(c: tk.Canvas, item_id, x, y, pil_im, anchor="nw"):
+    """先更新 Canvas 图像项再返回新的 PhotoImage 引用，保证旧引用释放时不会误删仍在显示的 Tcl 图像。"""
+    ph = ImageTk.PhotoImage(pil_im)
+    if item_id is None:
+        item_id = c.create_image(x, y, anchor=anchor, image=ph)
+    else:
+        c.itemconfigure(item_id, image=ph, state="normal")
+        c.coords(item_id, x, y)
+    return item_id, ph
+
+
+def round_window_corners(win, dark=False):
+    """让 Windows 11 DWM 给无边框 Toplevel（模态框、下拉弹层）套上原生圆角裁剪。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        win.update_idletasks()
+        hwnd = wintypes.HWND(win.winfo_id())
+        dwm = ctypes.windll.dwmapi
+        pref = ctypes.c_int(2)  # DWMWCP_ROUND
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        dark_v = ctypes.c_int(1 if dark else 0)
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
+    except Exception:
+        pass
+
+
 def rr_points(x1, y1, x2, y2, r):
     r = max(0.0, min(float(r), abs(x2 - x1) / 2.0, abs(y2 - y1) / 2.0))
     if r < 0.5:
@@ -149,6 +287,7 @@ class Tooltip:
             self.tip = tip
             tip.overrideredirect(True)
             tip.attributes("-topmost", True)
+            round_window_corners(tip, dark=True)
             outer = tk.Frame(tip, bg="#2A2B2E", bd=0)
             outer.pack(fill="both", expand=True, padx=1, pady=1)
             tk.Label(outer, text=self.text, font=F(11.5), bg="#1F2024", fg="#F5F5F7",
@@ -233,8 +372,15 @@ class Button(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 8 or h < 8:
             w, h = S(self._w_logical), S(self._h_logical)
-        self._poly = draw_rr(self, self._poly, 0.8, 0.8, w - 0.8, h - 0.8, S(8),
-                fill=bg, outline=border or "", width=1)
+        pbg = parent_bg(self.master)
+        if bg == pbg and not border:
+            # 幽灵态直接透出父背景，避免任何矩形色差缝
+            if self._poly is not None:
+                self.itemconfigure(self._poly, state="hidden")
+        else:
+            self._poly, self._bg_photo_ref = canvas_set_img(
+                self, self._poly, 0, 0, pil_rr(w, h, S(8), bg, outline=border, ow=1.0))
+            self.tag_lower(self._poly)
         icon_sz = S(15)
         iw = icon_sz if self._icon_name else 0
         gap = S(7) if self._icon_name and self._text else 0
@@ -247,7 +393,7 @@ class Button(tk.Canvas):
             if self._icon_item is None:
                 self._icon_item = self.create_image(x + icon_sz / 2, h / 2, image=im)
             else:
-                self.itemconfigure(self._icon_item, image=im)
+                self.itemconfigure(self._icon_item, image=im, state="normal")
                 self.coords(self._icon_item, x + icon_sz / 2, h / 2)
         else:
             if self._icon_item is not None:
@@ -321,17 +467,23 @@ class IconButton(tk.Canvas):
 
     def _redraw(self):
         super().configure(bg=parent_bg(self.master))
+        pbg = parent_bg(self.master)
         if self._hover:
             bg = self._hover_bg or C("hover")
         else:
-            bg = parent_bg(self.master)
+            bg = pbg
         fg = (self._hover_fg if (self._hover and self._hover_fg) else
               C(self._color_key) if self._color_key in PALETTE else self._color_key)
         w, h = self.winfo_width(), self.winfo_height()
         if w < 8 or h < 8:
             w = h = S(self._size)
-        self._poly = draw_rr(self, self._poly, 0, 0, w, h, S(self._rounded),
-                fill=bg, outline="")
+        if bg == pbg:
+            if self._poly is not None:
+                self.itemconfigure(self._poly, state="hidden")
+        else:
+            self._poly, self._bg_photo_ref = canvas_set_img(
+                self, self._poly, 0, 0, pil_rr(w, h, S(self._rounded), bg))
+            self.tag_lower(self._poly)
         im = ImageTk.PhotoImage(icon_image(self._icon, fg, S(self._icon_size)))
         self._icon_photo_ref = im
         if self._img_item is None:
@@ -370,8 +522,7 @@ class Entry(tk.Canvas):
         self.entry = tk.Entry(self, font=self._font, bd=0, highlightthickness=0,
                              bg=C("surface"), fg=C("text"),
                              relief="flat", justify=justify, insertwidth=1)
-        self._poly = draw_rr(self, None, 0.6, 0.6, (self.winfo_width() or S(width or 120)) - 0.6,
-                             S(height) - 0.6, S(8), fill=C("surface"), outline=C("border2"), width=1)
+        self._draw_frame(C("border2"))
         self.entry.place(x=S(12), y=0, relheight=1.0, height=-S(6), relwidth=1.0, width=-S(24))
         self.entry.bind("<FocusIn>", self._on_focus_in)
         self.entry.bind("<FocusOut>", self._on_focus_out)
@@ -380,14 +531,23 @@ class Entry(tk.Canvas):
         self._show_placeholder()
         self.bind("<Configure>", self._on_cfg)
 
+    def _draw_frame(self, border=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            w = self.winfo_reqwidth() or S(120)
+            h = self.winfo_reqheight() or S(36)
+        bc = border or (C("accent") if self.entry == self.focus_get() else C("border2"))
+        self._poly, self._bg_photo_ref = canvas_set_img(
+            self, self._poly, 0, 0, pil_rr(w, h, S(8), C("surface"), outline=bc, ow=1.0))
+        self.entry.place_configure(x=S(11), y=0, relheight=1.0, height=-S(6), relwidth=1.0, width=-S(22))
+
     def _on_cfg(self, e):
         self.entry.configure(bg=C("surface"))
         if self._ph_on:
             self.entry.configure(fg=C("text3"))
         elif self._placeholder and self.entry.get() != self._placeholder:
             self.entry.configure(fg=C("text"))
-        self._poly = draw_rr(self, self._poly, 0.6, 0.6, max(2, e.width) - 0.6, max(2, e.height) - 0.6,
-                S(8), fill=C("surface"), outline=(C("accent") if self.entry == self.focus_get() else C("border2")), width=1)
+        self._draw_frame(C("accent") if self.entry == self.focus_get() else C("border2"))
 
     def _show_placeholder(self):
         if self._placeholder and not self.entry.get():
@@ -396,17 +556,14 @@ class Entry(tk.Canvas):
             self.entry.insert(0, self._placeholder)
 
     def _on_focus_in(self, _e):
-        self.configure(border_color=C("accent")) if False else None
-        self._poly = draw_rr(self, self._poly, 0.6, 0.6, self.winfo_width() - 0.6, self.winfo_height() - 0.6,
-                S(8), fill=C("surface"), outline=C("accent"), width=1)
+        self._draw_frame(C("accent"))
         if self._ph_on:
             self.entry.delete(0, "end")
             self._ph_on = False
             self.entry.configure(fg=C("text"))
 
     def _on_focus_out(self, _e):
-        self._poly = draw_rr(self, self._poly, 0.6, 0.6, self.winfo_width() - 0.6, self.winfo_height() - 0.6,
-                S(8), fill=C("surface"), outline=C("border2"), width=1)
+        self._draw_frame(C("border2"))
         self._show_placeholder()
 
     def _on_key(self, e):
@@ -450,40 +607,83 @@ class Switch(tk.Canvas):
     def __init__(self, master, value=False, command=None):
         self._value = bool(value)
         self._command = command
-        super().__init__(master, bg=parent_bg(master), width=S(36), height=S(24),
+        self._t = 1.0 if self._value else 0.0
+        self._anim_job = None
+        self._img_item = None
+        self._photo_ref = None
+        super().__init__(master, bg=parent_bg(master), width=S(38), height=S(24),
                          highlightthickness=0, bd=0, cursor="hand2")
-        self._track = None
-        self._knob = None
         self._redraw()
         self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<Configure>", lambda e: self._draw_at(self._t) if self.winfo_width() >= 8 else None)
+        self.bind("<Destroy>", self._on_destroy)
+
+    def _is_dark_pal(self) -> bool:
+        try:
+            h = C("surface").lstrip("#")
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+            return (0.299 * r + 0.587 * g + 0.114 * b) < 128
+        except Exception:
+            return False
+
+    def _draw_at(self, t: float):
+        super().configure(bg=parent_bg(self.master))
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 8 or h < 8:
+            w, h = S(38), S(24)
+        im = pil_switch(w, h, int(round(t * 100)), self._is_dark_pal(),
+                        C("primary"), C("on_primary"), C("thumb"))
+        self._img_item, self._photo_ref = canvas_set_img(self, self._img_item, w / 2, h / 2, im, anchor="center")
 
     def _redraw(self):
-        super().configure(bg=parent_bg(self.master))
-        w, h = S(36), S(24)
-        ty1, ty2 = S(3), h - S(3)
-        self._track = draw_rr(self, self._track, 1, ty1, w - 1, ty2, (ty2 - ty1) / 2,
-                fill=C("primary") if self._value else C("thumb"), outline="")
-        kr = S(8.5)
-        cx = (w - kr - S(3)) if self._value else (kr + S(3))
-        if self._knob is None:
-            self._knob = self.create_oval(cx - kr, h / 2 - kr, cx + kr, h / 2 + kr,
-                                          fill=C("surface") if self._value else "#FFFFFF", outline="")
-        else:
-            self.coords(self._knob, cx - kr, h / 2 - kr, cx + kr, h / 2 + kr)
-            self.itemconfigure(self._knob, fill=(C("surface") if self._value else "#FFFFFF"))
+        self._t = 1.0 if self._value else 0.0
+        self._draw_at(self._t)
+
+    def _cancel_anim(self):
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+
+    def _on_destroy(self, _e=None):
+        self._cancel_anim()
 
     def get(self) -> bool:
         return self._value
 
-    def set(self, v, fire=False):
+    def set(self, v, fire=False, animate=False):
         self._value = bool(v)
-        self._redraw()
+        target = 1.0 if self._value else 0.0
+        self._cancel_anim()
+        if animate:
+            import time as _time
+            t0 = self._t
+            start_ms = _time.monotonic()
+            dur_ms = 95.0
+
+            def step():
+                if not self.winfo_exists():
+                    return
+                elapsed = (_time.monotonic() - start_ms) * 1000.0
+                p = max(0.0, min(1.0, elapsed / dur_ms))
+                ease = 1.0 - (1.0 - p) ** 3
+                self._t = t0 + (target - t0) * ease
+                self._draw_at(self._t)
+                if p < 1.0:
+                    self._anim_job = self.after(16, step)
+                else:
+                    self._anim_job = None
+            step()
+        else:
+            self._t = target
+            self._draw_at(self._t)
         if fire and self._command:
             self._command(self._value)
 
     def _toggle(self, _e=None):
-        self.set(not self._value, fire=True)
-
+        self.set(not self._value, fire=True, animate=True)
 
 class Segmented(tk.Canvas):
     def __init__(self, master, values, default=None, command=None, font_size=12.5, height=33):
@@ -515,7 +715,8 @@ class Segmented(tk.Canvas):
         w = sum(self._widths) + S(6)
         h = S(self._height)
         pad = S(3)
-        self._base = draw_rr(self, self._base, 0, 0, w, h, S(9), fill=C("subtle"), outline="", width=0)
+        self._base, self._base_photo = canvas_set_img(
+            self, self._base, 0, 0, pil_rr(w, h, S(9), C("subtle")), anchor="nw")
         x = pad
         for i, v in enumerate(self.values):
             sw = self._widths[i]
@@ -528,12 +729,13 @@ class Segmented(tk.Canvas):
                 self.itemconfigure(self._texts[i], text=v, font=fnt, fill=fg)
                 self.coords(self._texts[i], cx, h / 2)
             x += sw
-        # 选中胶囊放在文字下层
         idx = self.values.index(self._value) if self._value in self.values else 0
         ax1 = pad + sum(self._widths[:idx])
         ax2 = ax1 + self._widths[idx]
-        self._active_pill = draw_rr(self, self._active_pill, ax1, pad, ax2, h - pad, S(7),
-                fill=C("surface"), outline=C("border2"), width=1)
+        pw, ph_ = max(2, ax2 - ax1), max(2, h - 2 * pad)
+        self._active_pill, self._pill_photo = canvas_set_img(
+            self, self._active_pill, ax1, pad, pil_rr(pw, ph_, S(7), C("surface"), outline=C("border2"), ow=1.0),
+            anchor="nw")
         if self._base is not None:
             self.tag_raise(self._active_pill, self._base)
         for t in self._texts:
@@ -611,9 +813,14 @@ class MenuSelect(tk.Canvas):
 
     def _redraw(self):
         super().configure(bg=parent_bg(self.master))
-        w, h = S(self._width), S(34)
-        self._poly = draw_rr(self, self._poly, 0.6, 0.6, w - 0.6, h - 0.6, S(8),
-                fill=C("surface"), outline=C("border3") if self._hover else C("border2"), width=1)
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 20:
+            w = S(self._width)
+        if h < 10:
+            h = S(34)
+        self._poly, self._bg_photo_ref = canvas_set_img(
+            self, self._poly, 0, 0, pil_rr(w, h, S(8), C("surface"), outline=C("border3") if self._hover else C("border2"), ow=1.0))
+        self.tag_lower(self._poly)
         txt = fit_text(self._value, self._font, w - S(44))
         if self._txt is None:
             self._txt = self.create_text(S(12), h / 2, text=txt, font=self._font, fill=C("text"), anchor="w")
@@ -668,6 +875,13 @@ class MenuSelect(tk.Canvas):
         pop.overrideredirect(True)
         pop.attributes("-topmost", True)
         pop.configure(bg=C("border2"))
+        is_dark_p = False
+        try:
+            hh = C("surface").lstrip("#")
+            is_dark_p = (0.299 * int(hh[0:2], 16) + 0.587 * int(hh[2:4], 16) + 0.114 * int(hh[4:6], 16)) < 128
+        except Exception:
+            pass
+        round_window_corners(pop, dark=is_dark_p)
         holder = tk.Frame(pop, bg=C("surface"), padx=S(4), pady=S(4))
         holder.pack(fill="both", expand=True, padx=1, pady=1)
 
@@ -808,7 +1022,10 @@ class SmoothScroll(tk.Frame):
         self.canvas.pack(fill="both", expand=True)
         self.inner = tk.Frame(self.canvas, bg=bg)
         self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
-        self._thumb = self.canvas.create_polygon(*(rr_points(0, 0, 5, 30, 2.5)), fill=C("thumb"), outline="", width=0)
+        self._thumb_photo_ref = None
+        self._thumb, self._thumb_photo_ref = canvas_set_img(
+            self.canvas, None, 0, 0, pil_rr(max(2, S(5)), 30, min(S(2.5), S(2.5)), C("thumb")), anchor="nw")
+        self.canvas.itemconfigure(self._thumb, state="hidden")
         self._thumb_box = (0, 0, 0, 0)
         self._cur_px = 0.0
         self._target_px = 0.0
@@ -859,8 +1076,10 @@ class SmoothScroll(tk.Frame):
         x2 = cw - S(4)
         x1 = x2 - S(5)
         self._thumb_box = (x1, top, x2, top + th)
-        pts = rr_points(x1, top, x2, top + th, S(2.5))
-        self.canvas.coords(self._thumb, *pts)
+        tw_px = max(2, int(round(x2 - x1)))
+        th_px = max(6, int(round(th)))
+        self._thumb, self._thumb_photo_ref = canvas_set_img(
+            self.canvas, self._thumb, x1, top, pil_rr(tw_px, th_px, min(S(2.5), tw_px / 2.0), C("thumb")), anchor="nw")
         self.canvas.tag_raise(self._thumb)
 
     def wheel(self, delta):
@@ -1179,6 +1398,8 @@ class DataTable(tk.Frame):
                         cur_bg = ch.cget("bg")
                         if cur_bg in (C("surface"), C("hover"), C("active"), C("shell")):
                             ch.configure(bg=bg)
+                    elif getattr(ch, "_follow_parent_bg", False):
+                        ch.set_bg(bg)
                 except Exception:
                     pass
                 rec(ch)
@@ -1249,7 +1470,7 @@ class Modal:
         self.root = gui.root
         self.win = tk.Toplevel(self.root)
         self.win.overrideredirect(True)
-        self.win.configure(bg=C("border3"))
+        self.win.configure(bg=C("border2"))
         self.win.transient(self.root)
         w, h = S(width), S(height)
         rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
@@ -1258,6 +1479,13 @@ class Modal:
         y = int(ry + max(0, (rh - h) / 2))
         self.win.geometry(f"{w}x{h}+{x}+{y}")
         self.win.minsize(S(380), S(240))
+        is_dark_m = False
+        try:
+            hh = C("surface").lstrip("#")
+            is_dark_m = (0.299 * int(hh[0:2], 16) + 0.587 * int(hh[2:4], 16) + 0.114 * int(hh[4:6], 16)) < 128
+        except Exception:
+            pass
+        round_window_corners(self.win, dark=is_dark_m)
 
         outer = tk.Frame(self.win, bg=C("surface"), bd=0)
         outer.pack(fill="both", expand=True, padx=1, pady=1)

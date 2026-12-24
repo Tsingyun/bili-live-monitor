@@ -208,23 +208,33 @@ def short_ts(ts) -> str:
 
 
 class StatusDot(tk.Canvas):
+    _follow_parent_bg = True
+
     def __init__(self, master, color, size=8, bg=None):
         self._color = color
         self._sz = size
-        super().__init__(master, bg=bg or uk.parent_bg(master), width=S(size + 4), height=S(size + 4),
+        self._bg = bg or uk.parent_bg(master)
+        self._photo_ref = None
+        self._item = None
+        super().__init__(master, bg=self._bg, width=S(size + 4), height=S(size + 4),
                          highlightthickness=0, bd=0)
         self._draw()
 
     def _draw(self):
-        super().configure(bg=uk.parent_bg(self.master))
-        self.delete("all")
-        w = h = S(self._sz + 4)
-        r = S(self._sz) / 2.0
-        self.create_oval(w / 2 - r, h / 2 - r, w / 2 + r, h / 2 + r, fill=self._color, outline="")
+        super().configure(bg=self._bg)
+        w = S(self._sz + 4)
+        im = uk.pil_circle(max(2, S(self._sz)), self._color)
+        self._item, self._photo_ref = uk.canvas_set_img(self, self._item, w / 2, w / 2, im, anchor="center")
 
     def set_color(self, color):
-        self._color = color
-        self._draw()
+        if color != self._color:
+            self._color = color
+            self._draw()
+
+    def set_bg(self, bg):
+        if bg and bg != self._bg:
+            self._bg = bg
+            super().configure(bg=bg)
 
 
 class NavItem(tk.Canvas):
@@ -277,14 +287,18 @@ class NavItem(tk.Canvas):
             return
         super().configure(bg=uk.parent_bg(self.master))
         self.delete("all")
+        self._bg_photo_ref = None
         h = S(self._height_logical)
-        bg = C("active") if self._active else (C("hover") if self._hover else uk.parent_bg(self.master))
+        pbg = uk.parent_bg(self.master)
+        bg = C("active") if self._active else (C("hover") if self._hover else pbg)
         if self.collapsed:
             pad = max(S(8), int((w - S(36)) / 2))
             x1, x2 = pad, w - pad
         else:
             x1, x2 = S(2), w - S(2)
-        uk.draw_rr(self, None, x1, S(2), x2, h - S(2), S(9), fill=bg, outline="")
+        if bg != pbg:
+            pil_bg = uk.pil_rr(max(2, x2 - x1), max(2, h - S(4)), S(9), bg)
+            _it, self._bg_photo_ref = uk.canvas_set_img(self, None, x1, S(2), pil_bg, anchor="nw")
         fg = C("text") if self._active else (C("text") if self._hover else C("text2"))
         px = S(18)
         im = self._icon_photo(fg, px)
@@ -298,7 +312,6 @@ class NavItem(tk.Canvas):
             if self._badge:
                 self.create_text(x2 - S(12), h / 2, text=self._badge, font=F(11, mono=True),
                                  fill=C("accent") if self._active else C("text3"), anchor="e")
-
 
 class MonitorGUI:
     def __init__(self, engine, db, cfg, secret_store, paths: dict, actions: dict, start_visible: bool = True):
@@ -343,7 +356,7 @@ class MonitorGUI:
         self._avatar_jobs_inflight = set()
         self._modals = []
 
-        self.root.configure(bg=C("border_outer"))
+        self.root.configure(bg=C("shell"))
         self.root.title("B站直播监控助手")
         self.root.minsize(S(940), S(600))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
@@ -511,7 +524,7 @@ class MonitorGUI:
             u32.SetWindowPos(wintypes.HWND(hwnd), None, x, y, w, h, 0x0040)
             self.root.geometry(f"{w}x{h}+{x}+{y}")
         else:
-            self.outer_shell.pack_configure(padx=1, pady=1)
+            self.outer_shell.pack_configure(padx=0, pady=0)
             if self._restore_geom:
                 w, h, x, y = self._restore_geom
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -519,26 +532,74 @@ class MonitorGUI:
         self.max_btn.set_icon("restore" if self._maximized else "max")
         self._surface_radius = 0 if self._maximized else S(16)
         self._draw_surface_bg()
+        self._place_grips()
 
     def _bind_resize_handles(self):
-        specs = [
-            ("n", "size_ns", dict(relx=0.5, y=0, relwidth=1, width=-S(12), height=5), "top"),
-            ("s", "size_ns", dict(relx=0.5, rely=1.0, y=-5, relwidth=1, width=-S(12), height=5), "bottom"),
-            ("w", "size_we", dict(x=0, rely=0.5, y=-6, width=5, relheight=1, height=-12), "left"),
-            ("e", "size_we", dict(relx=1.0, x=-5, rely=0.5, y=-6, width=5, relheight=1, height=-12), "right"),
-            ("nw", "size_nw_se", dict(x=0, y=0, width=12, height=12), None),
-            ("ne", "size_ne_sw", dict(relx=1.0, x=-12, y=0, width=12, height=12), None),
-            ("sw", "size_ne_sw", dict(x=0, rely=1.0, y=-12, width=12, height=12), None),
-            ("se", "size_nw_se", dict(relx=1.0, x=-12, rely=1.0, y=-12, width=12, height=12), None),
-        ]
-        for name, cursor, place_kw, _side in specs:
-            grip = tk.Frame(self.root, bg=C("border_outer"), cursor=cursor)
-            grip.place(**place_kw)
-            grip.lift()
-            grip.bind("<ButtonPress-1>", lambda e, n=name: self._resize_start(e, n))
-            grip.bind("<B1-Motion>", self._resize_move)
-            grip.bind("<ButtonRelease-1>", self._resize_end)
-            self._grips.append(grip)
+        self._grip_widgets = {}
+
+        def mk(name, cursor):
+            g = tk.Frame(self.root, bg=C("shell"), cursor=cursor, highlightthickness=0, bd=0)
+            g.bind("<ButtonPress-1>", lambda e, n=name: self._resize_start(e, n))
+            g.bind("<B1-Motion>", self._resize_move)
+            g.bind("<ButtonRelease-1>", self._resize_end)
+            self._grip_widgets[name] = g
+            self._grips.append(g)
+
+        mk("n", "size_ns")
+        mk("s", "size_ns")
+        mk("s_left", "size_ns")
+        mk("w", "size_we")
+        mk("e", "size_we")
+        mk("nw", "size_nw_se")
+        mk("ne", "size_ne_sw")
+        mk("sw", "size_ne_sw")
+        mk("se", "size_nw_se")
+        self.sidebar.bind("<Configure>", lambda e: self._sync_grip_layout(), add="+")
+        self.root.bind("<Configure>", lambda e: self._sync_grip_layout(), add="+")
+        self._place_grips()
+
+    def _sync_grip_layout(self):
+        try:
+            self.root.after_idle(self._place_grips_now)
+        except Exception:
+            pass
+
+    def _place_grips(self):
+        self._place_grips_now()
+
+    def _place_grips_now(self):
+        if self._destroyed or not hasattr(self, "_grip_widgets"):
+            return
+        try:
+            sw_w = max(80, self.sidebar.winfo_width())
+            ch_h = S(44)
+            c_shell = C("shell")
+            c_surf = C("surface")
+            for g in self._grip_widgets.values():
+                g.place_forget()
+            if self._maximized:
+                return
+            gw = {}
+            # 左、上、下左：均在 shell 底色区域（顶栏+侧栏同色）
+            gw["n"] = (dict(x=0, y=0, relwidth=1.0, width=0, height=4), c_shell)
+            gw["w"] = (dict(x=0, y=0, width=4, relheight=1.0, height=0), c_shell)
+            gw["sw"] = (dict(x=0, rely=1.0, y=-10, width=10, height=10), c_shell)
+            gw["nw"] = (dict(x=0, y=0, width=10, height=10), c_shell)
+            gw["ne"] = (dict(relx=1.0, x=-10, y=0, width=10, height=10), c_shell)
+            # 右侧与下右：在 surface 白色画布区域
+            gw["e"] = (dict(relx=1.0, x=-4, y=ch_h, width=4, relheight=1.0, height=-ch_h - 10), c_surf)
+            gw["se"] = (dict(relx=1.0, x=-10, rely=1.0, y=-10, width=10, height=10), c_surf)
+            gw["s"] = (dict(x=sw_w, rely=1.0, y=-4, width=max(10, self.root.winfo_width() - sw_w), height=4), c_surf)
+            gw["s_left"] = (dict(x=0, rely=1.0, y=-4, width=sw_w, height=4), c_shell)
+            for k, v in gw.items():
+                if v is None or k not in self._grip_widgets:
+                    continue
+                place_kw, col = v
+                self._grip_widgets[k].configure(bg=col)
+                self._grip_widgets[k].place(**place_kw)
+                self._grip_widgets[k].lift()
+        except Exception:
+            pass
 
     def _resize_start(self, e, edge):
         self._resize_state = (edge, e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
@@ -611,7 +672,7 @@ class MonitorGUI:
             except Exception:
                 pass
         self._grips = []
-        self.root.configure(bg=C("border_outer"))
+        self.root.configure(bg=C("shell"))
         self._build_shell()
         self._apply_win32_frameless()
         self.root.geometry(geom)
@@ -631,8 +692,7 @@ class MonitorGUI:
         self._img_refs = []
 
         self.outer_shell = tk.Frame(self.root, bg=C("shell"), bd=0)
-        self.outer_shell.pack(fill="both", expand=True, padx=0 if self._maximized else 1,
-                              pady=0 if self._maximized else 1)
+        self.outer_shell.pack(fill="both", expand=True, padx=0, pady=0)
 
         # 顶部通栏（与侧栏同浅灰底，无割裂横线）
         self.chrome = tk.Frame(self.outer_shell, bg=C("shell"), height=S(44))
@@ -752,22 +812,14 @@ class MonitorGUI:
 
     def _draw_surface_bg(self):
         c = self.surface_canvas
-        c.delete("all")
         w = c.winfo_width()
         h = c.winfo_height()
         if w < 10 or h < 10:
             return
+        c.delete("all")
         r = float(min(self._surface_radius, w / 2, h / 2))
-        pts = []
-        if r > 1:
-            # 左上角四分之一圆弧：从 (0, r) 到 (r, 0)
-            for i in range(13):
-                ang = math.pi + (math.pi / 2.0) * (i / 12.0)
-                pts.extend([r + r * math.cos(ang), r + r * math.sin(ang)])
-            pts.extend([w, 0, w, h, 0, h])
-        else:
-            pts = [0, 0, w, 0, w, h, 0, h]
-        c.create_polygon(*pts, fill=C("surface"), outline="", smooth=False)
+        im = uk.pil_surface_bg(w, h, r, C("surface"))
+        self._surface_photo_item, self._surface_photo_ref = uk.canvas_set_img(c, None, 0, 0, im, anchor="nw")
 
     def _build_sidebar_content(self):
         for w in list(self.sidebar.winfo_children()):
@@ -825,13 +877,22 @@ class MonitorGUI:
 
     def _place_pages(self):
         for k, f in self.pages.items():
-            f.grid(row=0, column=0, sticky="nsew")
+            if k == self._current_page:
+                f.grid(row=0, column=0, sticky="nsew")
+            else:
+                f.grid(row=0, column=0, sticky="nsew")
+                f.grid_remove()
 
     def _show_page(self, key: str, initial: bool = False):
         if key not in self.pages:
             return
         self._current_page = key
-        self.pages[key].tkraise()
+        for k, f in self.pages.items():
+            if k == key:
+                f.grid(row=0, column=0, sticky="nsew")
+                f.tkraise()
+            else:
+                f.grid_remove()
         self.crumb_page.configure(text=key)
         self.page_title_lbl.configure(text=key)
         self.page_sub_lbl.configure(text=PAGE_SUBTITLES.get(key, ""))
@@ -2416,20 +2477,21 @@ class _MappedValue:
 
 
 def icon_image_logo(bg_hex: str, fg_hex: str, px: int):
-    """顶栏小应用图标：圆角实色底 + 4 根声波柱。"""
+    """顶栏小应用图标：4x 超采样圆角实色底 + 4 根圆头声波柱 + 预乘 Alpha 抗锯齿缩小。"""
     k = 4
-    S_ = max(16, int(px)) * k
+    px = max(16, int(px))
+    S_ = px * k
     im = Image.new("RGBA", (S_, S_), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
+    d = ImageDraw.Draw(im, "RGBA")
     d.rounded_rectangle([0, 0, S_ - 1, S_ - 1], radius=int(S_ * 0.26), fill=bg_hex)
     bars = [(-0.24, 0.22), (-0.08, 0.50), (0.08, 0.34), (0.24, 0.16)]
-    lw = max(2, int(S_ * 0.075))
+    lw = max(2, int(S_ * 0.078))
     for bx, h in bars:
         x = S_ * (0.5 + bx)
         half = S_ * h * 0.5
         cy = S_ * 0.52
-        d.line([(x, cy - half), (x, cy + half)], fill=fg_hex, width=lw)
-    return im.resize((max(16, int(px)), max(16, int(px))), Image.LANCZOS)
+        d.rounded_rectangle([x - lw / 2.0, cy - half, x + lw / 2.0, cy + half], radius=lw / 2.0, fill=fg_hex)
+    return uk._pil_downsample(im, (px, px))
 
 
 def paths_home(paths: dict) -> str:
