@@ -24,13 +24,16 @@ PALETTE: dict = {}
 
 _FONT_CACHE: dict = {}
 _IMG_CACHE: dict = {}
+_CTX_GEN = 0
+_CELL_RECYCLE = None  # 当前正在重绘的单元格复用上下文（_CellRecycler）
 
 
 def set_context(scale: float, fonts, palette: dict):
-    global SCALE, FONTS, PALETTE
+    global SCALE, FONTS, PALETTE, _CTX_GEN
     SCALE = float(scale)
     FONTS = fonts
     PALETTE = palette
+    _CTX_GEN += 1
     _FONT_CACHE.clear()
 
 
@@ -259,6 +262,69 @@ def draw_rr(c: tk.Canvas, item_id, x1, y1, x2, y2, r, **kw):
     return item_id
 
 
+def set_tooltip(widget, text: str):
+    """可重复调用的 Tooltip 绑定：复用已存在的 Tooltip 实例，避免 add='+' 绑定叠加泄漏。"""
+    tip = getattr(widget, "_tooltip_obj", None)
+    if tip is not None:
+        tip.set_text(text)
+        return tip
+    tip = Tooltip(widget, text)
+    widget._tooltip_obj = tip
+    return tip
+
+
+class _CellRecycler:
+    """DataTable 单元格重绘期间的控件复用器：优先按类型复用旧控件，仅清理未复用的旧控件。"""
+
+    def __init__(self, cells):
+        self.cells = list(cells)
+        self._pool = {id(c): list(c.winfo_children()) for c in self.cells}
+        self._cur = {id(c): 0 for c in self.cells}
+        self._pool_ids = {str(w) for c in self.cells for w in self._pool.get(id(c), [])}
+        self.claimed = set()
+
+    def claim(self, parent, pred):
+        key = id(parent)
+        lst = self._pool.get(key, [])
+        i = self._cur.get(key, 0)
+        for j in range(i, len(lst)):
+            w = lst[j]
+            try:
+                if w.winfo_exists() and pred(w):
+                    self._cur[key] = j + 1
+                    self.claimed.add(str(w))
+                    return w
+            except Exception:
+                continue
+        self._cur[key] = len(lst)
+        return None
+
+    def track(self, widget):
+        self.claimed.add(str(widget))
+
+    def cleanup_unclaimed(self):
+        for c in self.cells:
+            try:
+                for w in list(c.winfo_children()):
+                    wid = str(w)
+                    if wid in self._pool_ids and wid not in self.claimed:
+                        w.destroy()
+            except Exception:
+                pass
+
+
+def _recycle_claim(parent, pred):
+    rec = _CELL_RECYCLE
+    if rec is not None:
+        return rec.claim(parent, pred)
+    return None
+
+
+def _recycle_track(widget):
+    if _CELL_RECYCLE is not None:
+        _CELL_RECYCLE.track(widget)
+
+
 class Tooltip:
     def __init__(self, widget, text: str, delay: int = 420):
         self.w = widget
@@ -349,6 +415,7 @@ class Button(tk.Canvas):
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
         self._last_cfg_size = (0, 0)
+        self._draw_sig = None
         self.bind("<Configure>", self._on_configure)
         if tooltip:
             Tooltip(self, tooltip)
@@ -382,7 +449,6 @@ class Button(tk.Canvas):
         return (C("hover") if self._hover else pbg), (C("hover") if self._hover else pbg), C("text"), None
 
     def _redraw(self):
-        super().configure(bg=parent_bg(self.master))
         bg, border, fg, _ = self._colors()
         if not self._state_enabled:
             fg = C("text3")
@@ -391,6 +457,11 @@ class Button(tk.Canvas):
         if w < 8 or h < 8:
             w, h = S(self._w_logical), S(self._h_logical)
         pbg = parent_bg(self.master)
+        sig = (w, h, bg, border, fg, pbg, self._text, self._icon_name, self._state_enabled)
+        if sig == self._draw_sig:
+            return
+        self._draw_sig = sig
+        super().configure(bg=pbg)
         if bg == pbg and not border:
             # 幽灵态直接透出父背景，避免任何矩形色差缝
             if self._poly is not None:
@@ -430,16 +501,23 @@ class Button(tk.Canvas):
             self._text_item = None
 
     def set(self, text=None, state=None, kind=None):
-        if text is not None:
+        changed = False
+        if text is not None and text != self._text:
             self._text = text
             self._compute_width()
             super().configure(width=S(self._w_logical))
+            changed = True
         if state is not None:
-            self._state_enabled = state in ("normal", True)
-            super().configure(cursor="hand2" if self._state_enabled else "arrow")
-        if kind is not None:
+            en = state in ("normal", True)
+            if en != self._state_enabled:
+                self._state_enabled = en
+                super().configure(cursor="hand2" if self._state_enabled else "arrow")
+                changed = True
+        if kind is not None and kind != self._kind:
             self._kind = kind
-        self._redraw()
+            changed = True
+        if changed:
+            self._redraw()
 
     configure = set
     config = set
@@ -479,6 +557,7 @@ class IconButton(tk.Canvas):
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
         self._last_cfg_size = (int(self.winfo_width()), int(self.winfo_height()))
+        self._draw_sig = None
         self.bind("<Configure>", self._on_configure)
         self._redraw()
         if tooltip:
@@ -492,7 +571,6 @@ class IconButton(tk.Canvas):
         self._redraw()
 
     def _redraw(self):
-        super().configure(bg=parent_bg(self.master))
         pbg = parent_bg(self.master)
         if self._hover:
             bg = self._hover_bg or C("hover")
@@ -503,6 +581,11 @@ class IconButton(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 8 or h < 8:
             w = h = S(self._size)
+        sig = (w, h, bg, pbg, fg, self._icon)
+        if sig == self._draw_sig:
+            return
+        self._draw_sig = sig
+        super().configure(bg=pbg)
         if bg == pbg:
             if self._poly is not None:
                 self.itemconfigure(self._poly, state="hidden")
@@ -519,8 +602,9 @@ class IconButton(tk.Canvas):
             self.coords(self._img_item, w / 2, h / 2)
 
     def set_icon(self, icon):
-        self._icon = icon
-        self._redraw()
+        if icon != self._icon:
+            self._icon = icon
+            self._redraw()
 
     def _on_enter(self, _e):
         self._hover = True
@@ -1210,7 +1294,7 @@ class SmoothScroll(tk.Frame):
 
 
 class DataTable(tk.Frame):
-    """固定表头 + 自绘行 + 分页的数据表。列宽按权重与最小宽度精确分配。"""
+    """固定表头 + 自绘行 + 分页的数据表。列宽按权重与最小宽度精确分配（行/单元格控件池化复用）。"""
 
     def __init__(self, master, columns, render_row, row_height=60, page_size=30, on_double=None):
         super().__init__(master, bg=C("surface"))
@@ -1224,7 +1308,10 @@ class DataTable(tk.Frame):
         self.page = 0
         self.selected_key = None
         self._key_fn = lambda r, i: r.get("id", i)
-        self._row_frames = []
+        self._row_frames = []       # 当前页可见的行 Frame
+        self._row_pool = []         # 全部已创建的行 Frame（分页/刷新只 pack_forget 或原位复用，不销毁）
+        self._row_sig_fn = None
+        self._last_view_sig = None
         self._col_widths = []
 
         self.header = tk.Frame(self, bg=C("shell"), height=S(38))
@@ -1291,6 +1378,9 @@ class DataTable(tk.Frame):
     def set_key_fn(self, fn):
         self._key_fn = fn
 
+    def set_row_sig_fn(self, fn):
+        self._row_sig_fn = fn
+
     def set_empty_text(self, title, sub=""):
         self.empty_title.configure(text=title)
         self.empty_sub.configure(text=sub)
@@ -1338,36 +1428,24 @@ class DataTable(tk.Frame):
             self._last_layout_dims = dims
             import time as _t
             now_m = _t.monotonic()
-            # 距上一次尺寸变化小于 0.25s 视为正在连续拖拽缩放；否则视为单次布局变化（初次显示/最大化）
             self._in_continuous_resize = (prev_dims != (0, 0)) and ((now_m - getattr(self, '_last_dim_change_ts', 0.0)) < 0.25)
             self._last_dim_change_ts = now_m
             widths = self._compute_widths(hw - S(self.scroll._gutter))
             widths_changed = (widths != self._col_widths)
             self._col_widths = widths
-            x = S(4)
-            for i, col in enumerate(self.columns):
-                w = widths[i]
-                lbl = self.header_labels[i]
-                pad_l = S(12)
-                lbl.place_configure(x=x + pad_l, y=0, width=max(20, w - pad_l - S(10)), height=S(38))
-                x += w
             if widths_changed:
-                # 仅调整已有单元格宽度，不销毁重建控件
+                x = S(4)
+                for i, col in enumerate(self.columns):
+                    w = widths[i]
+                    lbl = self.header_labels[i]
+                    pad_l = S(12)
+                    lbl.place_configure(x=x + pad_l, y=0, width=max(20, w - pad_l - S(10)), height=S(38))
+                    x += w
                 for rf in self._row_frames:
-                    try:
-                        cells = rf._cells
-                        cx = S(4)
-                        for i, cf in enumerate(cells):
-                            cf.place_configure(x=cx, width=widths[i], relheight=1.0)
-                            cx += widths[i]
-                    except Exception:
-                        pass
-        # 窗口高度变化导致每页行数变化时做 180ms 防抖：
-        # 连续拖拽缩放过程中不反复销毁重建全部行控件（杜绝卡顿与大块闪烁），松手稳定后再刷新一次
+                    self._apply_row_widths(rf, widths)
         if ch >= S(200) and not self._in_set_rows:
             fit_ps = max(3, (ch - S(6)) // max(1, S(self.row_h)))
             if self._resize_active:
-                # 按住边缘把手拖拽期间：列宽照常实时跟随，但冻结行数绝不重建（彻底防卡顿闪烁）
                 self._deferred_fit_ps = fit_ps
                 return
             if fit_ps != self.page_size:
@@ -1379,10 +1457,8 @@ class DataTable(tk.Frame):
                         except Exception:
                             pass
                     if getattr(self, '_in_continuous_resize', False):
-                        # 连续拖拽中：等停止拖拽 200ms 后再统一重建一次行，拖拽过程只实时调列宽
                         self._fit_job = self.after(200, self._repaginate_fit_debounced)
                     else:
-                        # 初次显示/最大化/还原：下一拍立即精确补齐行数
                         self._fit_job = self.after(20, self._repaginate_fit_debounced)
 
     def set_resize_active(self, active: bool):
@@ -1413,107 +1489,200 @@ class DataTable(tk.Frame):
         if not self._in_set_rows and self.rows and self.winfo_exists():
             self.set_rows(self.rows, keep_page=True)
 
+    def _row_sig(self, r):
+        if self._row_sig_fn is not None:
+            try:
+                return self._row_sig_fn(r)
+            except Exception:
+                pass
+        try:
+            return tuple(sorted((str(k), repr(v)) for k, v in r.items()))
+        except Exception:
+            return repr(r)
+
+    def _create_row_shell(self):
+        rf = tk.Frame(self.scroll.inner, bg=C("surface"), height=S(self.row_h))
+        rf.pack(fill="x")
+        rf.pack_propagate(False)
+        rf._hair = tk.Frame(rf, bg=C("border1"), height=1)
+        rf._hair.place(relx=0.0, rely=1.0, x=S(16), relwidth=1.0, width=-S(32), height=1)
+        cells = []
+        for _ in self.columns:
+            cells.append(tk.Frame(rf, bg=C("surface")))
+        rf._cells = cells
+        rf._row_data = None
+        rf._key = None
+        rf._content_sig = None
+        rf._children_ready = False
+        rf._last_col_widths = None
+        rf._last_cell_bg = None
+        self._apply_row_widths(rf)
+        self._row_pool.append(rf)
+        return rf
+
+    def _apply_row_widths(self, rf, widths=None):
+        if widths is None:
+            widths = self._col_widths or self._compute_widths(
+                max(600, self.header.winfo_width() - S(self.scroll._gutter)))
+        if list(widths) == rf._last_col_widths:
+            return
+        cx = S(4)
+        for i, cf in enumerate(rf._cells):
+            if i >= len(widths):
+                break
+            cf.place_configure(x=cx, width=widths[i], relheight=1.0)
+            cx += widths[i]
+        rf._last_col_widths = list(widths)
+
     def set_rows(self, rows, keep_page=True):
-        # 渲染前按当前视口高度同步计算每页容量，确保一次渲染即精确满页，不先多渲染再裁切
         ch_now = self.scroll.canvas.winfo_height()
         if ch_now >= S(200) and not self._in_set_rows:
             self.page_size = max(3, (ch_now - S(6)) // max(1, S(self.row_h)))
         self._in_set_rows = True
-        if not keep_page:
-            self.page = 0
-        self.rows = list(rows)
-        total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
-        self.page = max(0, min(self.page, total_pages - 1))
-        for f in self._row_frames:
-            try:
-                f.destroy()
-            except Exception:
-                pass
-        self._row_frames = []
+        try:
+            if not keep_page:
+                self.page = 0
+            self.rows = list(rows)
+            total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
+            self.page = max(0, min(self.page, total_pages - 1))
 
-        if not self.rows:
-            self.empty_frame.pack(fill="both", expand=True, pady=S(90))
-            self.empty_frame.place_forget() if False else None
-            self.scroll._sync_thumb()
-        else:
-            if self.empty_frame.winfo_ismapped():
-                self.empty_frame.pack_forget()
             start = self.page * self.page_size
             end = min(len(self.rows), start + self.page_size)
-            for idx in range(start, end):
-                r = self.rows[idx]
-                key = self._key_fn(r, idx)
-                rf = tk.Frame(self.scroll.inner, bg=C("surface"), height=S(self.row_h))
-                rf.pack(fill="x")
-                rf.pack_propagate(False)
-                hair = tk.Frame(rf, bg=C("border1"), height=1)
-                hair.place(relx=0.0, rely=1.0, x=S(16), relwidth=1.0, width=-S(32), height=1)
-                cells = []
-                cx = S(4)
-                for col in self.columns:
-                    cf = tk.Frame(rf, bg=C("surface"))
-                    cells.append(cf)
-                    cx += 0  # 宽度在 _layout_row 中设置
-                rf._cells = cells
-                rf._row_data = r
-                rf._key = key
+            page_items = [(self._key_fn(self.rows[i], i), self.rows[i]) for i in range(start, end)]
+            view_sig = (
+                self.page_size,
+                self.page,
+                _CTX_GEN,
+                tuple((k, self._row_sig(r)) for k, r in page_items),
+            )
 
-                def bind_row(w, k=key, row=r):
-                    w.bind("<Enter>", lambda e, rf=rf: self._hover_row(rf, True))
-                    w.bind("<Leave>", lambda e, rf=rf: self._hover_row(rf, False))
-                    w.bind("<Button-1>", lambda e, k=k: self._select(k))
-                    if self.on_double:
-                        w.bind("<Double-1>", lambda e, k=k: self.on_double(k))
+            if view_sig != self._last_view_sig:
+                n = len(page_items)
+                while len(self._row_pool) < n:
+                    self._create_row_shell()
+                for i, (key, r) in enumerate(page_items):
+                    rf = self._row_pool[i]
+                    if str(rf.winfo_manager()) != "pack":
+                        rf.pack(fill="x")
+                    rf._row_data = r
+                    rf._key = key
+                    self._paint_row(rf)
+                for rf in self._row_pool[n:]:
+                    if str(rf.winfo_manager()) == "pack":
+                        rf.pack_forget()
+                self._row_frames = [self._row_pool[i] for i in range(n)]
+                self._last_view_sig = view_sig
+            else:
+                # 数据与页码完全未变：只处理选中态外观，不碰任何行控件内容
+                for rf in self._row_frames:
+                    self._apply_row_appearance(rf)
 
-                self._paint_row(rf)
-                self._row_frames.append(rf)
+            if not self.rows:
+                if not self.empty_frame.winfo_ismapped():
+                    self.empty_frame.pack(fill="both", expand=True, pady=S(90))
+            else:
+                if self.empty_frame.winfo_ismapped():
+                    self.empty_frame.pack_forget()
 
-        total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
-        self.count_lbl.configure(text=f"共 {len(self.rows)} 条记录" + (f" · 第 {self.page + 1} 页" if total_pages > 1 else ""))
-        self.page_lbl.configure(text=f"{self.page + 1} / {total_pages}")
-        self.prev_btn.set(state="normal" if self.page > 0 else "disabled")
-        self.next_btn.set(state="normal" if self.page < total_pages - 1 else "disabled")
-        self._in_set_rows = False
-        self.scroll.after_idle(self._relayout_and_paint)
+            total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
+            cnt_txt = f"共 {len(self.rows)} 条记录" + (f" · 第 {self.page + 1} 页" if total_pages > 1 else "")
+            pg_txt = f"{self.page + 1} / {total_pages}"
+            if self.count_lbl.cget("text") != cnt_txt:
+                self.count_lbl.configure(text=cnt_txt)
+            if self.page_lbl.cget("text") != pg_txt:
+                self.page_lbl.configure(text=pg_txt)
+            self.prev_btn.set(state="normal" if self.page > 0 else "disabled")
+            self.next_btn.set(state="normal" if self.page < total_pages - 1 else "disabled")
+            self.scroll._sync_thumb()
+            if self._relayout_job is None:
+                self.after_idle(self._run_relayout_job)
+        finally:
+            self._in_set_rows = False
 
-    def _relayout_and_paint(self):
-        self._relayout()
-        for rf in self._row_frames:
-            self._paint_row(rf)
-
-    def _paint_row(self, rf):
-        r = rf._row_data
-        selected = rf._key == self.selected_key
+    def _apply_row_appearance(self, rf):
+        selected = (rf._key == self.selected_key)
         bg = C("active") if selected else C("surface")
+        if rf._last_cell_bg == bg and getattr(rf, "_last_sel_flag", None) == selected:
+            return
         rf.configure(bg=bg)
         for cf in rf._cells:
             cf.configure(bg=bg)
-            for w in list(cf.winfo_children()):
-                w.destroy()
-        widths = self._col_widths or self._compute_widths(max(600, self.header.winfo_width() - S(self.scroll._gutter)))
-        cx = S(4)
-        for i, col in enumerate(self.columns):
-            rf._cells[i].place_configure(x=cx, width=widths[i], relheight=1.0)
-            cx += widths[i]
-        self.render_row(rf, r, rf._cells)
+
+        def _walk(w):
+            for ch in w.winfo_children():
+                try:
+                    if isinstance(ch, tk.Label):
+                        if ch.cget("bg") in (C("surface"), C("hover"), C("active"), C("shell")):
+                            ch.configure(bg=bg)
+                    elif getattr(ch, "_follow_parent_bg", False):
+                        ch.set_bg(bg)
+                except Exception:
+                    pass
+                _walk(ch)
+        _walk(rf)
+        rf._last_cell_bg = bg
+        rf._last_sel_flag = selected
+
         rail = getattr(rf, "_rail", None)
         if selected:
             if rail is None:
                 rail = tk.Frame(rf, bg=C("primary"))
                 rf._rail = rail
-            rail.place(x=0, y=S(10), width=S(2.5), height=S(self.row_h - 20))
-        elif rail is not None:
+            rail.place_configure(x=0, y=S(10), width=S(2.5), height=S(self.row_h - 20)) if str(rail.winfo_manager()) == "place" else rail.place(x=0, y=S(10), width=S(2.5), height=S(self.row_h - 20))
+            rail.lift()
+        elif rail is not None and str(rail.winfo_manager()) == "place":
             rail.place_forget()
-        bind_row_hover(rf, lambda enter, rf=rf: self._hover_row(rf, enter),
-                       on_click=lambda rf=rf: self._select(rf._key),
-                       on_double=(lambda rf=rf: self.on_double(rf._key)) if self.on_double else None)
+
+    def _paint_row(self, rf, force: bool = False):
+        global _CELL_RECYCLE
+        r = rf._row_data
+        self._apply_row_widths(rf)
+        content_sig = (rf._key, self._row_sig(r), _CTX_GEN)
+        need_content = force or (not rf._children_ready) or (rf._content_sig != content_sig)
+
+        # 确保 render_row 内 parent_bg(cells[i]) 读取到当前选中态背景色
+        selected = (rf._key == self.selected_key)
+        bg = C("active") if selected else C("surface")
+        if rf._last_cell_bg != bg:
+            rf.configure(bg=bg)
+            for cf in rf._cells:
+                cf.configure(bg=bg)
+            rf._last_cell_bg = bg
+            rf._last_sel_flag = selected
+
+        if need_content:
+            rec = _CellRecycler(rf._cells)
+            prev_rec = _CELL_RECYCLE
+            _CELL_RECYCLE = rec
+            ok = False
+            try:
+                self.render_row(rf, r, rf._cells)
+                ok = True
+            finally:
+                _CELL_RECYCLE = prev_rec
+                rec.cleanup_unclaimed()
+            if ok:
+                rf._children_ready = True
+                rf._content_sig = content_sig
+                # 新创建的 Label 已按当前 bg 创建；再统一确保一次（含 StatusDot 背景同步）
+                rf._last_sel_flag = None
+                self._apply_row_appearance(rf)
+                bind_row_hover(rf, lambda enter, rf=rf: self._hover_row(rf, enter),
+                               on_click=lambda rf=rf: self._select(rf._key),
+                               on_double=(lambda rf=rf: self.on_double(rf._key)) if self.on_double else None)
+                # bind_row_hover 的 Leave 延迟回调结束后保持选中态一致
 
     def _hover_row(self, rf, enter: bool):
         bg = C("active") if rf._key == self.selected_key else (C("hover") if enter else C("surface"))
+        if rf._last_cell_bg == bg and getattr(rf, "_hover_flag", None) == bool(enter):
+            return
+        rf._hover_flag = bool(enter)
+        rf._last_cell_bg = bg
+        rf._last_sel_flag = (rf._key == self.selected_key)
         rf.configure(bg=bg)
         for cf in rf._cells:
             cf.configure(bg=bg)
-        # 递归更新普通背景 Label（非状态色标签）
+
         def rec(w):
             for ch in w.winfo_children():
                 try:
@@ -1532,8 +1701,7 @@ class DataTable(tk.Frame):
         changed = key != self.selected_key
         self.selected_key = key
         for rf in self._row_frames:
-            self._paint_row(rf)
-        # 调用外部选择回调（通过 self.on_select）
+            self._apply_row_appearance(rf)
         cb = getattr(self, "on_select", None)
         if cb:
             cb(key)
@@ -1552,34 +1720,73 @@ class DataTable(tk.Frame):
             self.scroll.scroll_to_top()
 
 
+def _cell_label_refit(lbl, _e=None):
+    try:
+        w = lbl.winfo_width()
+        if w < 12:
+            if lbl.cget("text") != lbl._full_text:
+                lbl.configure(text=lbl._full_text)
+            lbl._fit_last_w = -1
+            return
+        full = lbl._full_text
+        fnt = lbl._refit_font
+        fkey = str(fnt)
+        if (abs(w - getattr(lbl, "_fit_last_w", -999)) < 6
+                and getattr(lbl, "_fit_last_full", None) == full
+                and getattr(lbl, "_fit_last_font", None) == fkey):
+            return
+        lbl._fit_last_w = w
+        lbl._fit_last_full = full
+        lbl._fit_last_font = fkey
+        fitted = fit_text(full, fnt, w - S(2))
+        if lbl.cget("text") != fitted:
+            lbl.configure(text=fitted)
+    except Exception:
+        pass
+
+
 def cell_label(parent, text, font_size=12.5, weight="regular", mono=False, fg_key="text",
                x=12, y=None, relheight=None, anchor="w", pad_right=12):
-    """在单元格 Frame 内放置宽度自适应且自动省略号截断的 Label。"""
+    """在单元格 Frame 内放置宽度自适应且自动省略号截断的 Label（支持重绘时原位复用）。"""
     fg = C(fg_key) if fg_key in PALETTE else fg_key
     fnt = F(font_size, weight, mono)
-    lbl = tk.Label(parent, text=text, font=fnt, bg=parent_bg(parent), fg=fg,
-                   anchor=anchor, justify="left", bd=0)
-    top = y if y is not None else 0
+    bg = parent_bg(parent)
+    lbl = _recycle_claim(parent, lambda w: isinstance(w, tk.Label) and getattr(w, "_is_cell_label", False))
+    created = lbl is None
+    if created:
+        lbl = tk.Label(parent, font=fnt, bg=bg, fg=fg, anchor=anchor, justify="left", bd=0)
+        lbl._is_cell_label = True
+        _recycle_track(lbl)
+    else:
+        lbl.configure(font=fnt, bg=bg, fg=fg, anchor=anchor)
+    lbl._full_text = str(text or "")
+    lbl._refit_font = fnt
+    lbl._fit_last_w = -1
     if y is None:
         lbl.place(x=S(x), y=0, relwidth=1.0, width=-S(x + pad_right), relheight=1.0, anchor="nw")
     else:
-        # 高度取设定值与字体实际 linespace+4 的最大值，保证任何字号下笔画上下绝不裁切
         lbl_h = max(S(relheight or 20), int(fnt.metrics("linespace")) + S(4))
         lbl.place(x=S(x), y=S(y), relwidth=1.0, width=-S(x + pad_right), height=lbl_h, anchor=anchor)
-    state = {"last": -1}
-    full = str(text or "")
+    lbl.bind("<Configure>", lambda e, l=lbl: _cell_label_refit(l))
+    lbl.after_idle(lambda l=lbl: _cell_label_refit(l))
+    return lbl
 
-    def refit(_e=None):
-        w = lbl.winfo_width()
-        if w < 12 or (state["last"] >= 0 and abs(w - state["last"]) < 6):
-            return
-        state["last"] = w
-        lbl.configure(text=fit_text(full, fnt, w - S(2)))
 
-    lbl.bind("<Configure>", refit)
-    lbl._full_text = full
-    lbl._refit_font = fnt
-    lbl.after_idle(refit)
+def row_label(parent, text, font_size=12, weight="regular", fg=None, fg_key="text2",
+              x=12, y=0, relheight=1.0, anchor="w"):
+    """表格行内普通单行 Label 的复用友好构造器（与直接 tk.Label().place 视觉一致）。"""
+    col = fg if fg is not None else (C(fg_key) if fg_key in PALETTE else fg_key)
+    bg = parent_bg(parent)
+    fnt = F(font_size, weight)
+    lbl = _recycle_claim(parent, lambda w: isinstance(w, tk.Label) and getattr(w, "_is_row_label", False))
+    if lbl is None:
+        lbl = tk.Label(parent, font=fnt, bg=bg, fg=col, anchor=anchor, bd=0)
+        lbl._is_row_label = True
+        _recycle_track(lbl)
+    else:
+        lbl.configure(font=fnt, bg=bg, fg=col, anchor=anchor)
+    lbl.configure(text=str(text or ""))
+    lbl.place(x=S(x), y=S(y), relheight=relheight)
     return lbl
 
 

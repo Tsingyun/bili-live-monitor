@@ -5,7 +5,7 @@
   状态色只出现在小圆点与极少量状态文字上，不堆砌彩色卡片与装饰。
 - 无边框自绘窗口栏：与外壳融为一体的最小化 / 最大化 / 关闭按钮、拖拽移动、边缘缩放、
   双击顶栏最大化；关闭窗口仅隐藏到托盘并停止周期刷新。
-- 字体：进程内私有加载开源思源黑体 CN + JetBrains Mono（SIL OFL），像素字号精确渲染。
+- 字体：进程内私有加载 HarmonyOS Sans SC + JetBrains Mono，像素字号精确渲染。
 - 图标：4x 超采样 Pillow 线性图标 + 极简声波应用图标。
 """
 from __future__ import annotations
@@ -207,6 +207,31 @@ def short_ts(ts) -> str:
         return "—"
 
 
+# ---------------- Win32 原生窗口移动（WM_SYSCOMMAND SC_MOVE|HTCAPTION 异步移交原生模态循环） ----------------
+WM_SYSCOMMAND = 0x0112
+SC_MOVE_HTCAPTION = 0xF012  # SC_MOVE | HTCAPTION：由 Windows DefWindowProc 进入原生模态移动循环（同 HTCAPTION 非客户区）
+SWP_MOVE_FLAGS = 0x0004 | 0x0010 | 0x0100  # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS
+
+
+def _ensure_win32_move_protos():
+    u32 = ctypes.windll.user32
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
+    u32.ReleaseCapture.argtypes = []
+    u32.ReleaseCapture.restype = wintypes.BOOL
+    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    u32.GetAsyncKeyState.restype = wintypes.SHORT
+    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u32.PostMessageW.restype = wintypes.BOOL
+    u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u32.SetWindowPos.restype = wintypes.BOOL
+
+
 class StatusDot(tk.Canvas):
     _follow_parent_bg = True
 
@@ -267,6 +292,7 @@ class NavItem(tk.Canvas):
         self._hover = False
         self._badge = ""
         self._img_cache = {}
+        self._draw_sig = None
         self._height_logical = height
         super().__init__(master, bg=C("shell"), height=S(height), highlightthickness=0, bd=0, cursor="hand2")
         self.bind("<Enter>", self._enter)
@@ -275,8 +301,10 @@ class NavItem(tk.Canvas):
         self.bind("<Configure>", lambda e: self._redraw() if e.width >= 20 else None)
 
     def set_active(self, active: bool):
-        self._active = bool(active)
-        self._redraw()
+        active = bool(active)
+        if active != self._active:
+            self._active = active
+            self._redraw()
 
     def set_badge(self, text: str):
         text = str(text or "")
@@ -302,12 +330,16 @@ class NavItem(tk.Canvas):
         w = self.winfo_width()
         if w < 20:
             return
-        super().configure(bg=uk.parent_bg(self.master))
-        self.delete("all")
-        self._bg_photo_ref = None
         h = S(self._height_logical)
         pbg = uk.parent_bg(self.master)
         bg = C("active") if self._active else (C("hover") if self._hover else pbg)
+        sig = (w, h, bg, pbg, self._active, self._hover, self._badge, self.collapsed)
+        if sig == self._draw_sig:
+            return
+        self._draw_sig = sig
+        super().configure(bg=pbg)
+        self.delete("all")
+        self._bg_photo_ref = None
         if self.collapsed:
             pad = max(S(8), int((w - S(36)) / 2))
             x1, x2 = pad, w - pad
@@ -329,6 +361,20 @@ class NavItem(tk.Canvas):
             if self._badge:
                 self.create_text(x2 - S(12), h / 2, text=self._badge, font=F(11, mono=True),
                                  fill=C("accent") if self._active else C("text3"), anchor="e")
+
+def _row_status_dot(parent, color, size, x, y, w=15, h=16):
+    """表格行内状态圆点的复用友好构造器：复用已有 StatusDot 且仅在颜色变化时重绘圆点。"""
+    bg = uk.parent_bg(parent)
+    dot = uk._recycle_claim(parent, lambda wg: isinstance(wg, StatusDot))
+    if dot is None:
+        dot = StatusDot(parent, color, size=size, bg=bg)
+        uk._recycle_track(dot)
+    else:
+        dot.set_color(color)
+        dot.set_bg(bg)
+    dot.place(x=S(x), y=S(y), width=S(w), height=S(h))
+    return dot
+
 
 class MonitorGUI:
     def __init__(self, engine, db, cfg, secret_store, paths: dict, actions: dict, start_visible: bool = True):
@@ -360,6 +406,15 @@ class MonitorGUI:
         self._maximized = False
         self._sidebar_collapsed = False
         self._restore_geom = None
+        self._pause_reasons = set()
+        self._post_sync_job = None
+        self._move_watch_job = None
+        self._move_watch_deadline = 0.0
+        self._maximize_chrome_dirty = False
+        self._drag_origin = None
+        self._fallback_drag_active = False
+        self._fallback_target = None
+        self._drag_fallback_job = None
         self._settings_cat = "push"
         self._settings_draft = dict(cfg.data)
         self._active_set_controls = []
@@ -479,28 +534,175 @@ class MonitorGUI:
         self._restore_geom = (w, h, x, y)
 
     # ---------------- 窗口 chrome 交互：拖拽 / 缩放 / 最小化 / 最大化 ----------------
+    def _window_rect(self):
+        """纯 Win32 读取顶层窗口物理屏幕矩形 (x, y, w, h)，支持多显示器负坐标与高 DPI。"""
+        try:
+            u32 = ctypes.windll.user32
+            _ensure_win32_move_protos()
+            rc = wintypes.RECT()
+            u32.GetWindowRect(wintypes.HWND(self.hwnd), ctypes.byref(rc))
+            return int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)
+        except Exception:
+            return self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width(), self.root.winfo_height()
+
+    # ---- 移动/缩放期间暂停周期 UI 刷新（不影响后台监控线程、Bark 推送与持久化） ----
+    def _begin_interactive_pause(self, reason: str):
+        reasons = getattr(self, "_pause_reasons", None)
+        if reasons is None:
+            self._pause_reasons = set()
+            reasons = self._pause_reasons
+        reasons.add(reason)
+        if self._refresh_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_job)
+            except Exception:
+                pass
+            self._refresh_job = None
+
+    def _end_interactive_pause(self, reason: str, sync: bool = False):
+        reasons = getattr(self, "_pause_reasons", None)
+        if reasons is None:
+            return
+        reasons.discard(reason)
+        if not reasons and not self._destroyed:
+            if sync:
+                self._schedule_post_interactive_sync()
+            else:
+                self._schedule_refresh()
+
+    def _schedule_post_interactive_sync(self):
+        if self._destroyed:
+            return
+        if getattr(self, "_post_sync_job", None) is None:
+            self._post_sync_job = self.root.after(20, self._run_post_interactive_sync)
+
+    def _run_post_interactive_sync(self):
+        self._post_sync_job = None
+        if self._destroyed or not self._visible:
+            return
+        self._pause_reasons.difference_update({"chrome_drag", "native_loop", "grip_resize"})
+        if not self._maximized and getattr(self, "_resize_state", None) is None:
+            rx, ry, rw, rh = self._window_rect()
+            self._restore_geom = (rw, rh, rx, ry)
+        if getattr(self, "_maximize_chrome_dirty", False):
+            self._maximize_chrome_dirty = False
+            try:
+                self._sync_maximize_visuals()
+            except Exception:
+                pass
+        try:
+            self.refresh_current_page(force=True)
+        except Exception as e:
+            logger.debug("交互结束后界面同步异常: %s", e)
+        self._schedule_refresh()
+
+    # ---- 顶栏拖动：仅首次越过阈值时交接到 Windows 原生模态移动循环，后续移动零 Python 回调 ----
     def _chrome_drag_start(self, e):
-        self._drag_origin = (e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
-                             self.root.winfo_width(), self.root.winfo_height())
+        x, y, w, h = self._window_rect()
+        self._drag_origin = (int(e.x_root), int(e.y_root), x, y, w, h)
+        self._fallback_drag_active = False
+        self._fallback_target = None
 
     def _chrome_drag_move(self, e):
-        if not hasattr(self, "_drag_origin"):
+        if self._drag_origin is None:
             return
         sx, sy, wx, wy, ww, wh = self._drag_origin
-        dx, dy = e.x_root - sx, e.y_root - sy
-        if abs(dx) < 3 and abs(dy) < 3:
+        dx, dy = int(e.x_root) - sx, int(e.y_root) - sy
+        if abs(dx) < 4 and abs(dy) < 4:
             return
-        if self._maximized:
-            # 从最大化状态拖出：按指针相对比例还原窗口尺寸
-            rw, rh = (self._restore_geom[:2] if self._restore_geom else (ww, wh))
-            self._maximized = False
-            self._apply_maximize_chrome()
-            nx = e.x_root - int(rw * 0.5)
-            ny = max(0, e.y_root - S(20))
-            self.root.geometry(f"{rw}x{rh}+{nx}+{ny}")
-            self._drag_origin = (e.x_root, e.y_root, nx, ny, rw, rh)
+
+        if getattr(self, "_fallback_drag_active", False):
+            self._fallback_target = (int(wx + dx), int(wy + dy))
+            if getattr(self, "_drag_fallback_job", None) is None:
+                self._drag_fallback_job = self.root.after(15, self._flush_fallback_drag)
             return
-        self.root.geometry(f"+{int(wx + dx)}+{int(wy + dy)}")
+
+        # 越过拖拽阈值：清除 _drag_origin 并一次性移交给 Windows 原生移动循环
+        self._drag_origin = None
+        self._begin_interactive_pause("chrome_drag")
+        handed_off = False
+        try:
+            u32 = ctypes.windll.user32
+            _ensure_win32_move_protos()
+            if self._maximized:
+                # 最大化状态拖出：先按抓取点在顶栏横向比例原位还原尺寸，再移交原生移动循环
+                pt = wintypes.POINT()
+                u32.GetCursorPos(ctypes.byref(pt))
+                cx, cy = int(pt.x), int(pt.y)
+                rw, rh = (self._restore_geom[:2] if self._restore_geom else (S(1200), S(780)))
+                fx = (sx - wx) / max(1, ww)
+                nx = int(round(cx - rw * fx))
+                ny = max(0, int(round(cy - S(22))))
+                self._maximized = False
+                self._restore_geom = (int(rw), int(rh), nx, ny)
+                u32.SetWindowPos(wintypes.HWND(self.hwnd), None, nx, ny, int(rw), int(rh), SWP_MOVE_FLAGS)
+                self._maximize_chrome_dirty = True
+            # 异步投递系统移动命令并立即返回：由 Windows 在自身 C 层启动原生模态移动循环（与 WM_NCHITTEST=HTCAPTION
+            # 触发的是同一套原生机制），不安装任何 Python WndProc 回调、不逐帧调用 geometry、不触发 ctypes GIL 重入
+            u32.ReleaseCapture()
+            ok = u32.PostMessageW(wintypes.HWND(self.hwnd), WM_SYSCOMMAND, SC_MOVE_HTCAPTION, 0)
+            handed_off = bool(ok)
+            if handed_off:
+                self._move_watch_deadline = time.monotonic() + 30.0
+                if getattr(self, "_move_watch_job", None) is None:
+                    self._move_watch_job = self.root.after(80, self._watch_native_move_end)
+        except Exception as ex:
+            logger.debug("原生窗口移动交接异常，回退合并帧移动: %s", ex)
+
+        if not handed_off:
+            # 回退方案也不逐事件调用 root.geometry()，而是合并帧 SetWindowPos
+            self._drag_origin = (sx, sy, wx, wy, ww, wh)
+            self._fallback_drag_active = True
+            self._fallback_target = (int(wx + dx), int(wy + dy))
+            if getattr(self, "_drag_fallback_job", None) is None:
+                self._drag_fallback_job = self.root.after(15, self._flush_fallback_drag)
+            return
+
+    def _flush_fallback_drag(self):
+        self._drag_fallback_job = None
+        pos = getattr(self, "_fallback_target", None)
+        if pos is None or self._destroyed:
+            return
+        try:
+            nx, ny = pos
+            u32 = ctypes.windll.user32
+            _ensure_win32_move_protos()
+            u32.SetWindowPos(wintypes.HWND(self.hwnd), None, int(nx), int(ny), 0, 0,
+                            0x0001 | SWP_MOVE_FLAGS)  # SWP_NOSIZE 其余标志
+        except Exception:
+            pass
+
+    def _chrome_drag_end(self, _e=None):
+        self._drag_origin = None
+        if getattr(self, "_fallback_drag_active", False):
+            self._fallback_drag_active = False
+            job = getattr(self, "_drag_fallback_job", None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                self._drag_fallback_job = None
+            self._flush_fallback_drag()
+            rx, ry, rw, rh = self._window_rect()
+            self._restore_geom = (rw, rh, rx, ry)
+            self._end_interactive_pause("chrome_drag", sync=True)
+
+    def _watch_native_move_end(self):
+        """原生移动循环期间只按 60ms 节奏查询物理左键状态（零布局/零绘制），松手即恢复一次刷新。"""
+        self._move_watch_job = None
+        if self._destroyed:
+            return
+        try:
+            u32 = ctypes.windll.user32
+            _ensure_win32_move_protos()
+            still_down = bool(u32.GetAsyncKeyState(0x01) & 0x8000)  # VK_LBUTTON
+        except Exception:
+            still_down = False
+        if still_down and time.monotonic() < getattr(self, "_move_watch_deadline", 0.0) and self._visible:
+            self._move_watch_job = self.root.after(60, self._watch_native_move_end)
+            return
+        self._end_interactive_pause("chrome_drag", sync=True)
 
     def _minimize(self):
         self.root.update_idletasks()
@@ -540,6 +742,10 @@ class MonitorGUI:
                 w, h, x, y = self._restore_geom
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
             u32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+        self._sync_maximize_visuals()
+
+    def _sync_maximize_visuals(self):
+        """只同步最大化/还原外观（图标、圆角、缩放把手），不改写窗口位置尺寸（供拖拽还原后使用）。"""
         self.max_btn.set_icon("restore" if self._maximized else "max")
         self._surface_radius = 0 if self._maximized else S(16)
         self._draw_surface_bg()
@@ -637,8 +843,9 @@ class MonitorGUI:
 
     def _resize_start(self, e, edge):
         self._set_tables_resize_active(True)
-        self._resize_state = (edge, e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
-                              self.root.winfo_width(), self.root.winfo_height())
+        self._begin_interactive_pause("grip_resize")
+        x, y, w, h = self._window_rect()
+        self._resize_state = (edge, int(e.x_root), int(e.y_root), x, y, w, h)
 
     def _resize_move(self, e):
         if not hasattr(self, "_resize_state") or self._maximized:
@@ -679,10 +886,7 @@ class MonitorGUI:
             except Exception:
                 pass
 
-    def _resize_end(self, _e):
-        self._set_tables_resize_active(False)
-        if hasattr(self, "_resize_state"):
-            self._resize_state = None
+    def _resize_end(self, _e=None):
         job = getattr(self, "_resize_job", None)
         if job is not None:
             try:
@@ -691,8 +895,12 @@ class MonitorGUI:
                 pass
             self._resize_job = None
         self._flush_resize()
-        self._restore_geom = (self.root.winfo_width(), self.root.winfo_height(),
-                              self.root.winfo_x(), self.root.winfo_y())
+        self._resize_state = None
+        self._set_tables_resize_active(False)
+        rx, ry, rw, rh = self._window_rect()
+        self._restore_geom = (rw, rh, rx, ry)
+        self._pause_reasons.discard("grip_resize")
+        self._schedule_post_interactive_sync()
 
     def _effective_dark(self, mode: str | None = None) -> bool:
         m = mode or self.cfg.get("theme", "System")
@@ -803,9 +1011,10 @@ class MonitorGUI:
         close_b.configure(height=S(44))
         close_b.pack(side="left")
 
-        for wgt in (self.chrome, left_ch, crumb1, crumb_sep, self.crumb_page):
+        for wgt in (self.chrome, left_ch, logo_cv, crumb1, crumb_sep, self.crumb_page):
             wgt.bind("<ButtonPress-1>", self._chrome_drag_start)
             wgt.bind("<B1-Motion>", self._chrome_drag_move)
+            wgt.bind("<ButtonRelease-1>", self._chrome_drag_end)
             wgt.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
 
         # 主体：左浅灰侧栏 + 右侧圆角白画布
@@ -987,8 +1196,9 @@ class MonitorGUI:
         self._refresh_nav()
         self.refresh_current_page(force=True)
 
-    def _refresh_nav(self):
-        ov = self.engine.get_overview()
+    def _refresh_nav(self, ov=None):
+        if ov is None:
+            ov = self.engine.get_overview()
         for k, item in self.nav_buttons.items():
             item.set_active(k == self._current_page)
             if k == "主播管理":
@@ -1046,6 +1256,19 @@ class MonitorGUI:
 
     def _show_impl(self):
         try:
+            self._pause_reasons.clear()
+            if getattr(self, "_move_watch_job", None) is not None:
+                try:
+                    self.root.after_cancel(self._move_watch_job)
+                except Exception:
+                    pass
+                self._move_watch_job = None
+            if getattr(self, "_post_sync_job", None) is not None:
+                try:
+                    self.root.after_cancel(self._post_sync_job)
+                except Exception:
+                    pass
+                self._post_sync_job = None
             u32 = ctypes.windll.user32
             u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
             self.root.deiconify()
@@ -1104,6 +1327,20 @@ class MonitorGUI:
 
     def _hide_impl(self):
         self._visible = False
+        self._pause_reasons.clear()
+        self._drag_origin = None
+        if getattr(self, "_post_sync_job", None) is not None:
+            try:
+                self.root.after_cancel(self._post_sync_job)
+            except Exception:
+                pass
+            self._post_sync_job = None
+        if getattr(self, "_move_watch_job", None) is not None:
+            try:
+                self.root.after_cancel(self._move_watch_job)
+            except Exception:
+                pass
+            self._move_watch_job = None
         if self._refresh_job is not None:
             try:
                 self.root.after_cancel(self._refresh_job)
@@ -1127,7 +1364,9 @@ class MonitorGUI:
 
     def destroy(self):
         self._destroyed = True
-        for jid in (self._refresh_job, self._ui_queue_job):
+        self._pause_reasons.clear()
+        for jid in (self._refresh_job, self._ui_queue_job, getattr(self, "_move_watch_job", None),
+                    getattr(self, "_post_sync_job", None), getattr(self, "_drag_fallback_job", None)):
             if jid is not None:
                 try:
                     self.root.after_cancel(jid)
@@ -1135,6 +1374,9 @@ class MonitorGUI:
                     pass
         self._refresh_job = None
         self._ui_queue_job = None
+        self._post_sync_job = None
+        self._drag_fallback_job = None
+        self._move_watch_job = None
         try:
             self.root.destroy()
         except Exception:
@@ -1144,13 +1386,15 @@ class MonitorGUI:
         self.root.mainloop()
 
     def _schedule_refresh(self):
-        if not self._visible or self._destroyed:
+        if not self._visible or self._destroyed or self._pause_reasons:
+            return
+        if self._refresh_job is not None:
             return
         self._refresh_job = self.root.after(1100, self._tick_refresh)
 
     def _tick_refresh(self):
         self._refresh_job = None
-        if not self._visible or self._destroyed:
+        if not self._visible or self._destroyed or self._pause_reasons:
             return
         try:
             self.refresh_current_page(force=False)
@@ -1159,10 +1403,10 @@ class MonitorGUI:
         self._schedule_refresh()
 
     def refresh_current_page(self, force: bool = False):
-        if self._destroyed:
+        if self._destroyed or (self._pause_reasons and not force):
             return
-        self._refresh_nav()
         ov = self.engine.get_overview()
+        self._refresh_nav(ov)
         hc = {"ok": "green_dot", "warning": "amber_dot", "critical": "red_dot", "paused": "gray_dot"}.get(ov["health"], "green_dot")
         if getattr(self, "side_dot", None) is not None and self.side_dot.winfo_exists():
             self.side_dot.set_color(C(hc))
@@ -1833,15 +2077,13 @@ class MonitorGUI:
         c0 = cells[0]
         uk.cell_label(c0, name, 12.5, "medium", fg_key="text", x=12, y=10, relheight=20)
         lbl_t = uk.cell_label(c0, title, 12, "regular", fg_key="text2", x=12, y=32, relheight=20)
-        uk.Tooltip(lbl_t, f"{name}：{title}")
+        uk.set_tooltip(lbl_t, f"{name}：{title}")
 
         # 2. 状态（小圆点 + 状态小字，直播中不整行染色）
         c1 = cells[1]
-        dot = StatusDot(c1, C("green_dot") if live else C("gray_dot"), size=7, bg=bg)
-        dot.place(x=S(11), y=S(23), width=S(15), height=S(16))
-        tk.Label(c1, text="直播中" if live else "已下播", font=F(12, "medium" if live else "regular"),
-                 bg=bg, fg=C("green") if live else C("text3"), anchor="w", bd=0).place(
-            x=S(28), y=0, relheight=1.0)
+        _row_status_dot(c1, C("green_dot") if live else C("gray_dot"), size=7, x=11, y=23, w=15, h=16)
+        uk.row_label(c1, "直播中" if live else "已下播", font_size=12, weight="medium" if live else "regular",
+                     fg=C("green") if live else C("text3"), x=28, y=0, relheight=1.0)
 
         # 3. 接口开播 / 检测时间
         c2 = cells[2]
@@ -1872,11 +2114,9 @@ class MonitorGUI:
         # 6. 推送状态
         c5 = cells[5]
         notified = bool(r.get("notified"))
-        dot2 = StatusDot(c5, C("green_dot") if notified else C("gray_dot"), size=6, bg=bg)
-        dot2.place(x=S(10), y=S(23), width=S(14), height=S(16))
-        tk.Label(c5, text="已通知" if notified else "未推送", font=F(11.5), bg=bg,
-                 fg=C("text2") if notified else C("text3"), anchor="w", bd=0).place(
-            x=S(25), y=0, relheight=1.0)
+        _row_status_dot(c5, C("green_dot") if notified else C("gray_dot"), size=6, x=10, y=23, w=14, h=16)
+        uk.row_label(c5, "已通知" if notified else "未推送", font_size=11.5,
+                     fg=C("text2") if notified else C("text3"), x=25, y=0, relheight=1.0)
 
     def _set_hist_today(self, days_ago: int):
         self.hist_date_entry.set(time.strftime("%Y-%m-%d", time.localtime(time.time() - days_ago * 86400)))
@@ -1990,8 +2230,8 @@ class MonitorGUI:
                       11.5, mono=True, fg_key="text2", x=12)
 
         c1 = cells[1]
-        lbl_t = tk.Label(c1, text=tmap.get(r["type"], r["type"]), font=F(12), bg=bg, fg=C("text2"), anchor="w")
-        lbl_t.place(x=S(12), y=0, relheight=1.0)
+        uk.row_label(c1, tmap.get(r["type"], r["type"]), font_size=12, fg=C("text2"),
+                     x=12, y=0, relheight=1.0)
 
         tag = "测试 · " if r["type"] == "test" else ("模拟 · " if r["is_simulated"] else "")
         title_txt = tag + (r.get("title") or "")
@@ -2001,14 +2241,12 @@ class MonitorGUI:
         if r.get("group_name"):
             sub2 += f"  ·  分组 {r['group_name']}"
         lbl_sub = uk.cell_label(c2, sub2, 11.5, fg_key="text3", x=12, y=31, relheight=20)
-        uk.Tooltip(lbl_sub, sub2)
+        uk.set_tooltip(lbl_sub, sub2)
 
         c3 = cells[3]
-        dot = StatusDot(c3, C(dot_key), size=7, bg=bg)
-        dot.place(x=S(10), y=S(21), width=S(15), height=S(16))
-        tk.Label(c3, text=st_txt, font=F(12, "medium" if st_col in ("red", "amber") else "regular"),
-                 bg=bg, fg=C(st_col) if st_col != "text2" else C("text2"), anchor="w", bd=0).place(
-            x=S(26), y=0, relheight=1.0)
+        _row_status_dot(c3, C(dot_key), size=7, x=10, y=21, w=15, h=16)
+        uk.row_label(c3, st_txt, font_size=12, weight="medium" if st_col in ("red", "amber") else "regular",
+                     fg=C(st_col), x=26, y=0, relheight=1.0)
 
         c4 = cells[4]
         detail = r.get("detail") or r.get("last_error") or ("已送达全部目标设备" if r["status"] == "success" else "—")
@@ -2016,7 +2254,7 @@ class MonitorGUI:
             detail = f"{detail} · {r['last_error']}"
         lbl_d = uk.cell_label(c4, detail, 12, fg_key="red" if r["status"] == "failed" and r.get("last_error") else "text2",
                               x=12, y=9, relheight=20)
-        uk.Tooltip(lbl_d, detail)
+        uk.set_tooltip(lbl_d, detail)
         sub4 = f"尝试 {r['attempts']}/{r['max_attempts']}"
         if r.get("manual_resends"):
             sub4 += f"  ·  手动重发 {r['manual_resends']} 次"
