@@ -6,6 +6,7 @@
   python manage.py stop        # 通过本地 IPC 优雅停止后台监控
   python manage.py restart     # 无窗口重启后台监控
   python manage.py status      # 查看运行状态、自启状态与 IPC 心跳
+  python manage.py diag        # 输出监控线程、HTTP、数据库、推送与 GUI 性能诊断 JSON
   python manage.py uninstall --keep-data | --delete-data
 """
 import base64
@@ -160,6 +161,16 @@ def status():
         return {"running": False, "autostart": ast["enabled"]}
 
 
+def diag():
+    """输出内部性能与稳定性诊断（JSON），不影响运行中的实例与界面。"""
+    d = ipc_call(ROOT, "/diagnostics", timeout=5.0)
+    if not d:
+        print("后台进程未运行或 IPC 暂不可达。")
+        return None
+    print(json.dumps(d, ensure_ascii=False, indent=2))
+    return d
+
+
 def install(enable_autostart: bool = True):
     from app.icons import ensure_app_icon
     ensure_app_icon(os.path.join(ROOT, "app.ico"))
@@ -264,6 +275,8 @@ if __name__ == "__main__":
         restart()
     elif cmd == "status":
         status()
+    elif cmd == "diag":
+        diag()
     elif cmd == "uninstall":
         keep = "--delete-data" not in sys.argv
         uninstall(keep_data=keep)

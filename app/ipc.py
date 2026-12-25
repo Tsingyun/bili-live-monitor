@@ -60,7 +60,9 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         result = {"ok": True}
         try:
-            if path == "/status":
+            if path == "/diagnostics":
+                result = cb["diagnostics"]() if cb.get("diagnostics") else {"ok": False, "error": "unsupported"}
+            elif path == "/status":
                 result = cb["status"]()
             elif path == "/open":
                 cb["open_gui"]()

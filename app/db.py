@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS ix_notif_status_retry ON notifications(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS ix_notif_created ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_notif_uid_type_status ON notifications(uid, type, status, id DESC);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -95,23 +97,144 @@ class Database:
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.path = db_path
         self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._db_stats = {
+            "commit_count": 0, "commit_total_ms": 0.0, "commit_max_ms": 0.0,
+            "tx_count": 0, "rollback_count": 0,
+            "lock_acquire_count": 0, "lock_wait_total_ms": 0.0, "lock_wait_max_ms": 0.0,
+            "lock_wait_over_50ms": 0,
+        }
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
-        with self._lock:
+        with self._lock_ctx():
             self._conn.executescript(SCHEMA)
-            self._conn.commit()
+            self._conn.execute("PRAGMA wal_autocheckpoint=1000")
+            self._commit()
 
     def close(self):
-        with self._lock:
+        with self._lock_ctx():
             try:
-                self._conn.commit()
+                self._commit()
                 self._conn.close()
             except Exception:
                 pass
 
+    # ---------------- 锁 / 事务 / 性能统计 ----------------
+    @contextmanager
+    def _lock_ctx(self):
+        t0 = time.monotonic()
+        self._lock.acquire()
+        wait_ms = (time.monotonic() - t0) * 1000.0
+        st = self._db_stats
+        try:
+            st["lock_acquire_count"] += 1
+            st["lock_wait_total_ms"] += wait_ms
+            if wait_ms > st["lock_wait_max_ms"]:
+                st["lock_wait_max_ms"] = round(wait_ms, 3)
+            if wait_ms > 50.0:
+                st["lock_wait_over_50ms"] += 1
+            yield
+        finally:
+            self._lock.release()
+
+    def _commit(self):
+        """统一提交入口：嵌套在 transaction() 内时延迟到最外层一次提交，保证事务原子性。"""
+        if self._tx_depth > 0:
+            return
+        t0 = time.monotonic()
+        self._conn.commit()
+        ms = (time.monotonic() - t0) * 1000.0
+        st = self._db_stats
+        st["commit_count"] += 1
+        st["commit_total_ms"] += ms
+        if ms > st["commit_max_ms"]:
+            st["commit_max_ms"] = round(ms, 3)
+
+    @contextmanager
+    def transaction(self):
+        """事务上下文：持有 RLock 期间内层所有数据库方法自动合并为单个原子事务。
+        正常退出仅 commit 一次；抛出异常则 rollback 全部内层写入，避免半批次状态落库。"""
+        with self._lock_ctx():
+            outer = (self._tx_depth == 0)
+            self._tx_depth += 1
+            if outer:
+                self._db_stats["tx_count"] += 1
+            try:
+                yield self
+            except Exception:
+                self._tx_depth -= 1
+                if outer:
+                    try:
+                        self._conn.rollback()
+                    finally:
+                        self._db_stats["rollback_count"] += 1
+                raise
+            else:
+                self._tx_depth -= 1
+                if outer:
+                    self._commit()
+
+    def get_db_stats(self) -> dict:
+        with self._lock:
+            st = dict(self._db_stats)
+        st["commit_avg_ms"] = round(st["commit_total_ms"] / st["commit_count"], 3) if st["commit_count"] else 0.0
+        st["lock_wait_avg_ms"] = round(st["lock_wait_total_ms"] / st["lock_acquire_count"], 4) if st["lock_acquire_count"] else 0.0
+        st["in_transaction"] = self._tx_depth > 0
+        return st
+
+    def wal_checkpoint_passive(self) -> tuple:
+        """非阻塞被动检查点（不等待读者/写者，不锁主业务）。"""
+        with self._lock_ctx():
+            try:
+                row = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                return tuple(row) if row is not None else ()
+            except Exception as e:
+                logger.debug("WAL passive checkpoint 跳过: %s", e)
+                return ()
+
+    # ---------------- 批量 meta / 状态统计 ----------------
+    def get_metas(self, keys) -> dict:
+        keys = [str(k) for k in keys]
+        if not keys:
+            return {}
+        qs = ",".join("?" for _ in keys)
+        with self._lock_ctx():
+            rows = self._conn.execute(f"SELECT key, value FROM meta WHERE key IN ({qs})", keys).fetchall()
+        out = {}
+        for r in rows:
+            try:
+                out[r["key"]] = json.loads(r["value"])
+            except Exception:
+                out[r["key"]] = r["value"]
+        return out
+
+    def set_metas(self, mapping: dict):
+        if not mapping:
+            return
+        with self._lock_ctx():
+            for k, v in mapping.items():
+                txt = json.dumps(v, ensure_ascii=False)
+                self._conn.execute(
+                    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(k), txt),
+                )
+            self._commit()
+
+    def count_notification_status(self) -> dict:
+        """按状态聚合统计失败/待推送数量，避免每次概览拉取上千条完整通知正文到 Python。"""
+        out = {"pending": 0, "retrying": 0, "failed": 0, "partial": 0}
+        with self._lock_ctx():
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM notifications "
+                "WHERE status IN ('pending','retrying','failed','partial') GROUP BY status"
+            ).fetchall()
+        for r in rows:
+            out[r["status"]] = int(r["cnt"])
+        return out
+
     # ---------------- meta ----------------
     def get_meta(self, key: str, default=None):
-        with self._lock:
+        with self._lock_ctx():
             row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
             if not row:
                 return default
@@ -122,12 +245,12 @@ class Database:
 
     def set_meta(self, key: str, value):
         txt = json.dumps(value, ensure_ascii=False)
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute(
                 "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, txt),
             )
-            self._conn.commit()
+            self._commit()
 
     # ---------------- anchors ----------------
     def list_anchors(self, enabled_only: bool = False) -> list[dict]:
@@ -135,17 +258,17 @@ class Database:
         if enabled_only:
             sql += " WHERE enabled=1"
         sql += " ORDER BY position ASC, created_at ASC"
-        with self._lock:
+        with self._lock_ctx():
             return [dict(r) for r in self._conn.execute(sql).fetchall()]
 
     def get_anchor(self, uid: int) -> dict | None:
-        with self._lock:
+        with self._lock_ctx():
             return _row_to_dict(self._conn.execute("SELECT * FROM anchors WHERE uid=?", (uid,)).fetchone())
 
     def add_anchor(self, info: dict, notify_start: bool = True) -> tuple[bool, str]:
         uid = int(info["uid"])
         now = time.time()
-        with self._lock:
+        with self._lock_ctx():
             exists = self._conn.execute("SELECT uid FROM anchors WHERE uid=?", (uid,)).fetchone()
             if exists:
                 return False, f"主播已在监控列表中（UID {uid}）"
@@ -169,7 +292,7 @@ class Database:
                     now,
                 ),
             )
-            self._conn.commit()
+            self._commit()
         return True, f"已添加主播 {info.get('name') or uid}"
 
     def update_anchor(self, uid: int, fields: dict):
@@ -179,18 +302,32 @@ class Database:
         fields["updated_at"] = time.time()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [int(uid)]
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute(f"UPDATE anchors SET {cols} WHERE uid=?", vals)
-            self._conn.commit()
+            self._commit()
+
+    def update_anchors_batch(self, updates: dict) -> int:
+        """批量更新主播字段：整个映射在一个事务内完成，仅提交一次。键为 uid，值为字段字典。"""
+        items = [(int(k), dict(v)) for k, v in (updates or {}).items() if v]
+        if not items:
+            return 0
+        now = time.time()
+        with self.transaction():
+            for uid, fields in items:
+                fields["updated_at"] = now
+                cols = ", ".join(f"{k}=?" for k in fields)
+                vals = list(fields.values()) + [uid]
+                self._conn.execute(f"UPDATE anchors SET {cols} WHERE uid=?", vals)
+        return len(items)
 
     def delete_anchor(self, uid: int):
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute("DELETE FROM anchors WHERE uid=?", (int(uid),))
-            self._conn.commit()
+            self._commit()
 
     def move_anchor(self, uid: int, direction: int) -> bool:
         """direction: -1 上移, +1 下移"""
-        with self._lock:
+        with self._lock_ctx():
             rows = [r["uid"] for r in self._conn.execute("SELECT uid FROM anchors ORDER BY position ASC, created_at ASC").fetchall()]
             if uid not in rows:
                 return False
@@ -201,22 +338,22 @@ class Database:
             rows[idx], rows[new_idx] = rows[new_idx], rows[idx]
             for i, u in enumerate(rows):
                 self._conn.execute("UPDATE anchors SET position=? WHERE uid=?", (i, u))
-            self._conn.commit()
+            self._commit()
             return True
 
     # ---------------- sessions ----------------
     def open_session(self, session_key: str, uid: int, room_id: int, name: str, title: str,
                      api_start_ts: float, detected_ts: float):
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute(
                 """INSERT OR IGNORE INTO sessions(session_key, uid, room_id, name, title, api_start_ts,
                    first_detected_ts, last_seen_live_ts, created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                 (session_key, uid, room_id, name, title, api_start_ts or 0, detected_ts, detected_ts, detected_ts),
             )
-            self._conn.commit()
+            self._commit()
 
     def touch_session(self, session_key: str, seen_ts: float, title: str | None = None, name: str | None = None):
-        with self._lock:
+        with self._lock_ctx():
             if title is not None and name is not None:
                 self._conn.execute(
                     "UPDATE sessions SET last_seen_live_ts=?, title=?, name=? WHERE session_key=? AND end_detected_ts IS NULL",
@@ -227,12 +364,12 @@ class Database:
                     "UPDATE sessions SET last_seen_live_ts=? WHERE session_key=? AND end_detected_ts IS NULL",
                     (seen_ts, session_key),
                 )
-            self._conn.commit()
+            self._commit()
 
     def close_session(self, session_key: str, end_ts: float):
         if not session_key:
             return
-        with self._lock:
+        with self._lock_ctx():
             row = self._conn.execute("SELECT * FROM sessions WHERE session_key=?", (session_key,)).fetchone()
             if row and row["end_detected_ts"] is None:
                 # 直播时长优先依据接口提供的开播时间计算到程序确认下播的时刻；同时保留检测时长依据
@@ -248,18 +385,18 @@ class Database:
                 )
             elif row and row["duration_sec"] is None:
                 pass
-            self._conn.commit()
+            self._commit()
 
     def mark_session_notified(self, session_key: str):
         if not session_key:
             return
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute("UPDATE sessions SET notified=1 WHERE session_key=?", (session_key,))
-            self._conn.commit()
+            self._commit()
 
     def close_dangling_sessions(self, now: float):
         """进程异常退出后重启时，把上次遗留未关闭的场次按最后检测到的时间封口（不伪造时长）。"""
-        with self._lock:
+        with self._lock_ctx():
             rows = self._conn.execute(
                 "SELECT session_key, last_seen_live_ts FROM sessions WHERE end_detected_ts IS NULL"
             ).fetchall()
@@ -273,7 +410,7 @@ class Database:
                     "UPDATE sessions SET end_detected_ts=?, duration_sec=?, duration_basis=? WHERE session_key=?",
                     (end, dur, basis, r["session_key"]),
                 )
-            self._conn.commit()
+            self._commit()
 
     def list_sessions(self, uid: int | None = None, date_str: str | None = None, limit: int = 2000) -> list[dict]:
         sql = "SELECT * FROM sessions WHERE 1=1"
@@ -292,7 +429,7 @@ class Database:
                 pass
         sql += " ORDER BY first_detected_ts DESC LIMIT ?"
         args.append(limit)
-        with self._lock:
+        with self._lock_ctx():
             return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
 
     def export_sessions_csv(self, dest_path: str, uid: int | None = None, date_str: str | None = None) -> int:
@@ -323,7 +460,7 @@ class Database:
         now = float(n.get("created_at") or time.time())
         n = dict(n)
         dedupe = n.get("dedupe_key") or f"manual:{now}:{n.get('uid',0)}:{n.get('title','')}"
-        with self._lock:
+        with self._lock_ctx():
             existing = self._conn.execute(
                 "SELECT id, status FROM notifications WHERE dedupe_key=?", (dedupe,)
             ).fetchone()
@@ -343,11 +480,11 @@ class Database:
                     float(n.get("next_retry_at") or now), float(n.get("expires_at") or (now + 900)),
                 ),
             )
-            self._conn.commit()
+            self._commit()
             return True, cur.lastrowid
 
     def get_due_notifications(self, now: float, limit: int = 5) -> list[dict]:
-        with self._lock:
+        with self._lock_ctx():
             rows = self._conn.execute(
                 """SELECT * FROM notifications WHERE status IN ('pending','retrying') AND next_retry_at <= ?
                    ORDER BY created_at ASC LIMIT ?""",
@@ -360,13 +497,13 @@ class Database:
         fields["updated_at"] = time.time()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [int(nid)]
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute(f"UPDATE notifications SET {cols} WHERE id=?", vals)
-            self._conn.commit()
+            self._commit()
 
     def retry_notification(self, nid: int, ttl_sec: float = 900, max_attempts: int = 4) -> bool:
         now = time.time()
-        with self._lock:
+        with self._lock_ctx():
             row = self._conn.execute("SELECT id, status FROM notifications WHERE id=?", (nid,)).fetchone()
             if not row:
                 return False
@@ -375,7 +512,7 @@ class Database:
                    max_attempts=?, last_error='', manual_resends=manual_resends+1 WHERE id=?""",
                 (now, now + ttl_sec, max_attempts, nid),
             )
-            self._conn.commit()
+            self._commit()
             return True
 
     def list_notifications(self, only_failed: bool = False, limit: int = 500) -> list[dict]:
@@ -383,15 +520,15 @@ class Database:
         if only_failed:
             sql += " WHERE status IN ('failed','partial','retrying')"
         sql += " ORDER BY id DESC LIMIT ?"
-        with self._lock:
+        with self._lock_ctx():
             return [dict(r) for r in self._conn.execute(sql, (limit,)).fetchall()]
 
     def get_notification(self, nid: int) -> dict | None:
-        with self._lock:
+        with self._lock_ctx():
             return _row_to_dict(self._conn.execute("SELECT * FROM notifications WHERE id=?", (nid,)).fetchone())
 
     def last_start_success_ts(self, uid: int) -> float:
-        with self._lock:
+        with self._lock_ctx():
             row = self._conn.execute(
                 """SELECT created_at FROM notifications WHERE uid=? AND type='start'
                    AND status IN ('success','partial') ORDER BY id DESC LIMIT 1""",
@@ -401,12 +538,12 @@ class Database:
 
     def cleanup_old(self, days: int = 90):
         cutoff = time.time() - days * 86400
-        with self._lock:
+        with self._lock_ctx():
             self._conn.execute("DELETE FROM sessions WHERE first_detected_ts < ? AND end_detected_ts IS NOT NULL", (cutoff,))
             self._conn.execute(
                 "DELETE FROM notifications WHERE created_at < ? AND status IN ('success','failed','partial')", (cutoff,)
             )
-            self._conn.commit()
+            self._commit()
 
 
 def fmt_ts(ts) -> str:

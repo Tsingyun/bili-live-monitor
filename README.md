@@ -27,12 +27,87 @@
 
 ---
 
+## 零门槛：发给 Agent 一键部署（推荐）
+
+如果你在用 AI 编程助手 / 电脑 Agent（如 WorkBuddy、Claude Code、Cursor、Codex 等），**完全不用自己动手装环境、敲命令**：
+
+1. 先想好三件事（也可以先留空，装完在界面里点鼠标补填）：
+   - **安装位置**：默认建议 `D:\BiliLiveMonitor`（纯英文路径）；
+   - **Bark 设备密钥**：iPhone 装好 Bark App 后首页那串字符（想稍后自己在界面粘贴也行）；
+   - **想监控的主播**：UID、个人空间链接或直播间链接，一行一个（想稍后自己添加也行）。
+2. 把下面**整个代码框里的文字**复制下来，连同你的密钥/主播清单一起发给你的 Agent 即可：
+
+````text
+请帮我在当前 Windows 10/11 电脑上自动部署「B站直播监控助手」（开源仓库：https://github.com/Tsingyun/bili-live-monitor）。全程由你直接执行命令完成，不要只给我教程。遇到问题先自行排查解决，最后再用大白话向我汇报结果。
+
+【用户参数】
+- 安装目录：<可选，默认 D:\BiliLiveMonitor>
+- Bark 设备密钥：<可选，在此粘贴；没有就先留空，并提醒我之后在程序设置里添加>
+- 主播清单（UID / 直播间号 / space.bilibili.com 或 live.bilibili.com 链接）：<可选，一行一个；没有就先留空>
+
+【执行步骤与硬性要求】
+1. 环境检查：确认是 Windows 10/11，运行 `python --version`（不行再试 `py -3 --version`）确认有 Python 3.10 及以上。若没装 Python，告诉我去 https://www.python.org/downloads/ 安装并勾选 "Add python.exe to PATH"，装好后再继续。确认 git 可用。
+2. 拉取代码：若目标目录还不是本仓库，执行 `git clone https://github.com/Tsingyun/bili-live-monitor.git "<安装目录>"`；若已存在 `.git` 且工作区干净，可 `git -C "<安装目录>" pull --ff-only`。不要删除已有的 `data\`、`config.json` 或 `logs\`。
+3. 创建虚拟环境并装依赖（在 `<安装目录>` 下执行）：
+   - 若 `.venv\Scripts\python.exe` 不存在：`python -m venv .venv`
+   - `.venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple`
+4. 正式安装并启动后台（用非交互命令，不要直接跑 `scripts\install.bat`，因为它末尾有 pause 会卡住等待按键）：
+   - 在 `<安装目录>` 执行 `.venv\Scripts\python.exe -X utf8 manage.py install`
+   - 它会自动创建桌面快捷方式「B站直播监控助手」、开始菜单项、注册登录自启任务，并以 `pythonw.exe` 无黑窗方式启动后台监控（管理窗口默认收在托盘，不弹窗打扰）。
+5. 写入 Bark 密钥（仅当用户给了密钥时执行；全程保密）：
+   - 在 `<安装目录>` 下用 `.venv\Scripts\python.exe -X utf8` 运行下面这段 Python（密钥通过子进程环境变量 BLM_NEW_KEY 传入，不要硬编码进落盘脚本文件）：
+     ```python
+     import os, sys
+     root = r"<安装目录>"
+     sys.path.insert(0, root)
+     from app.paths import ensure_dirs
+     from app.security import SecretStore
+     paths = ensure_dirs(root)
+     store = SecretStore(paths["data_dir"])
+     store.add_key(os.environ["BLM_NEW_KEY"])
+     print("密钥后端:", store.backend, "| 已保存密钥数量:", len(store.get_keys()))
+     ```
+   - 铁律：不要把完整 Bark 密钥打印到终端输出、写进日志、写进 `config.json` 或任何会提交到 git 的文件里；不要把密钥提交进仓库。用完删除临时脚本文件。
+6. 批量添加主播（仅当用户给了主播清单时执行；离线直写本地数据库，不另起监控线程）：
+   - 在 `<安装目录>` 用 `.venv\Scripts\python.exe -X utf8` 运行下面这段 Python：
+     ```python
+     import sys
+     root = r"<安装目录>"
+     sys.path.insert(0, root)
+     from app.paths import ensure_dirs
+     from app.db import Database
+     from app.config import ConfigManager
+     from app.security import SecretStore
+     from app.monitor import MonitorEngine
+     paths = ensure_dirs(root)
+     db = Database(paths["db_path"])
+     cfg = ConfigManager(paths["config_path"])
+     secrets = SecretStore(paths["data_dir"])
+     engine = MonitorEngine(db, cfg, secrets, avatar_dir=paths["avatar_dir"])  # 注意：不要调用 start_background()
+     for item in ["<主播1>", "<主播2>"]:
+         ok, msg = engine.add_anchor_by_input(item)
+         print(ok, msg)
+     engine.bili.close()
+     db.close()
+     ```
+   - 若后台进程已经在运行，它会按下一轮周期自动读到新主播，无需重启；添加结果逐条记录稍后汇报给我。
+7. 验收检查（全部执行并把关键结果告诉我）：
+   - `.venv\Scripts\python.exe -X utf8 manage.py status`：确认「登录自启任务: 已开启」「后台进程: 运行中」「Bark 已配置密钥」（若配置了密钥应为 True）。
+   - `.venv\Scripts\python.exe -X utf8 manage.py diag`：确认能正常返回 JSON（包含 monitor / http / db / push / threads 等诊断字段），记录 `tick_status` 与数据库提交耗时。
+   - 确认没有弹出常驻黑窗口，桌面已出现「B站直播监控助手」快捷方式。
+8. 最后用通俗中文向我汇报：安装目录、自启是否开启、后台是否运行、密钥保存数量（不要显示完整密钥）、每个主播添加是否成功，并提示我双击桌面「B站直播监控助手」→ 程序设置 → 点「发送测试通知」验证手机能收到 Bark 推送。
+````
+
+> 小提示：密钥只存在你自己电脑的 Windows 凭据管理器里（或 DPAPI 加密文件兜底），Agent 也不会把它写进任何代码或上传。
+
+---
+
 ## 一、三步开始用（全程照着点就行）
 
 ### 第 1 步：安装（约 2 分钟）
 
 1. 确认电脑装了 **Python 3.10 或以上**。没有的话去 [python.org/downloads](https://www.python.org/downloads/) 下载安装，**安装第一屏记得勾选 `Add python.exe to PATH`**。
-2. 下载本项目的 ZIP（点页面右上角 `Code` → `Download ZIP`），解压到一个**纯英文路径**的文件夹，例如 `D:\BiliLiveMonitor`。
+2. 下载本项目的 ZIP（点页面右上角 `Code` → `Download ZIP`），或用 `git clone https://github.com/Tsingyun/bili-live-monitor.git` 拉取，放到一个**纯英文路径**的文件夹，例如 `D:\BiliLiveMonitor`。
 3. 双击打开文件夹里的 **`scripts\install.bat`**，等它自动装好依赖、创建桌面图标、打开开机自启并启动后台。看到 `Setup finished` 就成功了。
 
 > 安装成功后，桌面会出现 **`B站直播监控助手`** 图标，开始菜单里也会有 `B站直播监控助手` 文件夹（含「打开管理界面」「停止监控」「卸载助手」）。以后日常操作**双击桌面图标即可，不用再跑安装脚本**。
@@ -151,6 +226,7 @@ Windows 有时会把不常用图标折叠进托盘的 `^` 箭头里，点开找�
 
 ```bat
 .venv\Scripts\python.exe manage.py status     :: 查看运行状态、自启与最近检测
+.venv\Scripts\python.exe manage.py diag       :: 输出监控/HTTP/数据库/推送/GUI 内部诊断 JSON（只读）
 .venv\Scripts\python.exe manage.py start      :: 无窗口启动后台
 .venv\Scripts\python.exe manage.py stop       :: 优雅停止后台
 .venv\Scripts\python.exe manage.py restart    :: 无窗口重启
@@ -183,7 +259,12 @@ BiliLiveMonitor\
 - **接口**：只请求 B 站公开的直播状态接口与 Bark 推送接口，无浏览器自动化、无付费 AI、无本地网页管理后台。批量接口若偶发 `412` 风控，会自动冷却并无缝切换到免登录降级接口，监控与轮播判断照常准确。
 - **安全通信**：管理界面与后台通过仅监听 `127.0.0.1` 的本地进程通信（端口 18573–18592 自动选择）并校验随机 Token，不对外网开放；不提供远程控制，也不上传数据。
 - **密钥保护**：优先存 Windows 凭据管理器（目标 `BiliLiveMonitor/BarkKeys`），文件兜底使用系统 DPAPI 加密；日志会自动把密钥打码成 `***`。
-- **稳定性**：全局单实例互斥、登录自启与异常自动拉起、休眠唤醒后自动续检、网络异常指数退避、配置损坏自动备份恢复、心跳看门狗。
+- **稳定性**：全局单实例互斥、登录自启与异常自动拉起、休眠唤醒后自动续检、网络异常指数退避、配置损坏自动备份恢复、分级心跳看门狗（暂停时不干预；单轮超时只观察、不杀线程、不并发重查；线程意外退出安全重启且有每小时频率上限）。
+- **性能与资源优化（近期专项升级）**：
+  - **监控引擎**：单轮检测中的心跳、主播状态与元数据合并为**一次 SQLite 事务提交**（开启 WAL），减少写盘锁竞争；提供完整生命周期指标（最近开始/完成/成功时间、当前耗时、单轮均值/峰值、跳过重叠次数）。
+  - **网络层**：非主线程使用 `threading.local()` 线程局部 `requests.Session` 复用连接且互不干扰，保留批量查询、`412` 风控熔断与免登录接口降级，并记录请求次数与平均/最大延迟。
+  - **头像与界面流畅度**：后台与界面头像下载都用固定 2 线程有界池并做同 UID 在途去重；主播列表按 UID **原位复用行控件**（跨分钟时长刷新零重建），历史页忽略纯心跳字段刷新，概览页一次查询多处复用；后台回主线程的任务队列支持「同标签合并 + 每轮数量/时间双预算分片执行」，大量刷新也不卡界面。
+  - **内部诊断**：运行 `.venv\Scripts\python.exe manage.py diag` 可随时只读查看监控线程、HTTP 延迟、数据库锁等待与提交耗时、推送队列积压与成功率、线程存活、头像任务以及界面刷新耗时/任务积压等 JSON 指标（不堆在主界面上，也不干扰监控）。
 
 ## 七、开发者：运行验收测试
 
@@ -194,3 +275,11 @@ set BLM_TEST_BARK_KEY=你的设备密钥
 ```
 
 15 项测试覆盖真实 B 站接口与真实 Bark 推送、分批隔离与 412 熔断降级、开播触发与防重、停机补发、断网退避、推送重试、托盘与 GUI、登录自启、无黑窗、配置恢复、暂停/重启/卸载与资源占用。详细结果写入 `tests/test_report.json`（该文件不入库）。测试全部使用独立临时目录与测试凭据，不会改动正式数据，也不会向正式密钥推送。
+
+另外还有一组**纯本地、不发真实推送、不动鼠标**的性能与稳定性单元测试（16 项），随时可以跑：
+
+```bat
+.venv\Scripts\python.exe -m unittest tests.test_perf_stability -v
+```
+
+覆盖数据库事务合并与锁统计、看门狗超时只观察不并发/不杀线程与恢复后继续检测、暂停不干预、HTTP 多线程 Session 隔离、主播列表行复用与搜索隐藏、历史页心跳过滤、界面消息队列预算分片与同标签合并等。

@@ -426,7 +426,24 @@ class MonitorGUI:
         self._push_sel_id = None
         self._avatar_img_cache = {}
         self._avatar_jobs_inflight = set()
+        self._avatar_pool = None
+        self._avatar_pool_lock = threading.Lock()
+        self._avatar_pil_font_cache = {}
+        self._anchor_rows = {}
+        self._anchor_top_line = None
+        self._anchor_empty_box = None
+        self._ui_coalesce_tags = set()
+        self._ui_coalesce_lock = threading.Lock()
+        self._gui_perf = {
+            "tick_count": 0, "tick_avg_ms": 0.0, "tick_max_ms": 0.0,
+            "ui_cb_count": 0, "ui_cb_over_50ms": 0, "ui_cb_max_ms": 0.0,
+            "ui_queue_max_backlog": 0, "ui_queue_last_batch_count": 0, "ui_queue_budget_exits": 0,
+        }
         self._modals = []
+        try:
+            self.engine.gui_perf_provider = self.get_gui_perf_stats
+        except Exception:
+            pass
 
         self.root.configure(bg=C("shell"))
         self.root.title("B站直播监控助手")
@@ -1216,8 +1233,21 @@ class MonitorGUI:
         self.apply_theme(new_mode)
 
     # ---------------- 生命周期与刷新队列 ----------------
-    def post_ui(self, fn):
-        self._ui_queue.put(("fn", fn))
+    def post_ui(self, fn, tag: str | None = None, page: str | None = None):
+        """投递任务到 Tk 主线程队列。
+
+        tag：合并键。同一合并键尚未执行时重复投递会被直接合并，避免后台高频回调堆积重复刷新任务。
+        page：可选的目标页面标记。当执行时窗口已切换离开该页面，视为过期页面更新丢弃（不触碰控件）。
+        """
+        if self._destroyed:
+            return
+        if tag is not None:
+            with self._ui_coalesce_lock:
+                if tag in self._ui_coalesce_tags:
+                    self._gui_perf["ui_coalesced_dropped"] = self._gui_perf.get("ui_coalesced_dropped", 0) + 1
+                    return
+                self._ui_coalesce_tags.add(tag)
+        self._ui_queue.put(("fn", fn, tag, page))
 
     def _run_async(self, fn, on_done=None):
         def _wrap():
@@ -1230,26 +1260,64 @@ class MonitorGUI:
         threading.Thread(target=_wrap, daemon=True).start()
 
     def _process_ui_queue(self):
+        """Tk 主线程定时消费 UI 队列：每轮最多 80 个任务或 35ms 时间预算，剩余交由下一轮。"""
         if self._destroyed:
             return
-        try:
-            while True:
+        t_start = time.monotonic()
+        processed = 0
+        max_items = 80
+        budget_sec = 0.035
+        backlog_before = self._ui_queue.qsize()
+        self._gui_perf["ui_queue_max_backlog"] = max(self._gui_perf["ui_queue_max_backlog"], backlog_before)
+        self._ui_queue_job = None
+        while processed < max_items:
+            if self._destroyed:
+                return
+            if processed > 0 and (time.monotonic() - t_start) >= budget_sec:
+                self._gui_perf["ui_queue_budget_exits"] += 1
+                break
+            try:
                 item = self._ui_queue.get_nowait()
-                try:
-                    if item[0] == "fn":
-                        item[1]()
-                    elif item[0] == "done":
-                        _, cb, res, err = item
-                        if cb:
-                            cb(res, err)
-                except Exception as e:
-                    logger.exception("UI 队列任务异常: %s", e)
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            kind = item[0]
+            try:
+                if kind == "fn":
+                    _, fn, tag, page = item
+                    if tag is not None:
+                        with self._ui_coalesce_lock:
+                            self._ui_coalesce_tags.discard(tag)
+                    # 页面已切换或窗口隐藏/销毁时，跳过针对特定页面的过期界面更新
+                    if page is not None and self._current_page != page:
+                        continue
+                    tc = time.monotonic()
+                    fn()
+                    cb_ms = (time.monotonic() - tc) * 1000.0
+                    self._gui_perf["ui_cb_count"] += 1
+                    self._gui_perf["ui_cb_max_ms"] = max(self._gui_perf["ui_cb_max_ms"], round(cb_ms, 2))
+                    if cb_ms > 50.0:
+                        self._gui_perf["ui_cb_over_50ms"] += 1
+                elif kind == "done":
+                    _, cb, res, err = item
+                    if cb:
+                        cb(res, err)
+            except Exception as e:
+                logger.exception("UI 队列任务异常: %s", e)
+            processed += 1
+        self._gui_perf["ui_queue_last_batch_count"] = processed
         try:
-            self._ui_queue_job = self.root.after(100, self._process_ui_queue)
+            if not self._destroyed:
+                self._ui_queue_job = self.root.after(20 if self._ui_queue.qsize() > 0 else 100, self._process_ui_queue)
         except Exception:
             pass
+
+    def get_gui_perf_stats(self) -> dict:
+        """轻量 GUI 性能快照（仅读取普通字典数字，可从非主线程安全调用，不触碰任何 Tk 控件）。"""
+        d = dict(self._gui_perf)
+        d["queue_backlog_now"] = self._ui_queue.qsize()
+        with self._ui_coalesce_lock:
+            d["coalesce_pending_tags"] = len(self._ui_coalesce_tags)
+        return d
 
     def show_window(self):
         self.post_ui(self._show_impl)
@@ -1377,6 +1445,17 @@ class MonitorGUI:
         self._post_sync_job = None
         self._drag_fallback_job = None
         self._move_watch_job = None
+        with self._ui_coalesce_lock:
+            self._ui_coalesce_tags.clear()
+        with self._avatar_pool_lock:
+            pool = self._avatar_pool
+            self._avatar_pool = None
+            self._avatar_jobs_inflight.clear()
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         try:
             self.root.destroy()
         except Exception:
@@ -1396,10 +1475,16 @@ class MonitorGUI:
         self._refresh_job = None
         if not self._visible or self._destroyed or self._pause_reasons:
             return
+        t0 = time.monotonic()
         try:
             self.refresh_current_page(force=False)
         except Exception as e:
             logger.debug("界面刷新异常: %s", e)
+        ms = (time.monotonic() - t0) * 1000.0
+        gp = self._gui_perf
+        gp["tick_count"] += 1
+        gp["tick_avg_ms"] = round(gp["tick_avg_ms"] + (ms - gp["tick_avg_ms"]) / min(gp["tick_count"], 200), 3)
+        gp["tick_max_ms"] = round(max(gp["tick_max_ms"], ms), 3)
         self._schedule_refresh()
 
     def refresh_current_page(self, force: bool = False):
@@ -1420,7 +1505,7 @@ class MonitorGUI:
         self.top_pause_btn.set(text="恢复监控" if ov["paused"] else "暂停监控")
 
         if self._current_page == "监控概览":
-            self._refresh_overview(force)
+            self._refresh_overview(force, ov)
         elif self._current_page == "主播管理":
             self._refresh_anchors(force)
         elif self._current_page == "直播历史":
@@ -1663,8 +1748,9 @@ class MonitorGUI:
         self.ov_warn_label.pack(fill="x")
         return outer
 
-    def _refresh_overview(self, force: bool):
-        ov = self.engine.get_overview()
+    def _refresh_overview(self, force: bool, ov: dict | None = None):
+        if ov is None:
+            ov = self.engine.get_overview()
         dot_key = {"ok": "green_dot", "warning": "amber_dot", "critical": "red_dot", "paused": "gray_dot"}.get(ov["health"], "green_dot")
         self.ov_big_dot.set_color(C(dot_key))
         self.ov_status_lbl.configure(text=ov["health_label"])
@@ -1756,7 +1842,11 @@ class MonitorGUI:
 
         self.anchor_scroll = uk.SmoothScroll(f, bg=C("surface"), gutter=14)
         self.anchor_scroll.pack(fill="both", expand=True, padx=(S(24), S(20)), pady=(0, S(12)))
-        tk.Frame(self.anchor_scroll.inner, bg=C("border2"), height=1).pack(fill="x")
+        self._anchor_top_line = tk.Frame(self.anchor_scroll.inner, bg=C("border2"), height=1)
+        self._anchor_top_line.pack(fill="x")
+        self._anchor_rows = {}
+        self._anchor_empty_box = None
+        self._last_anchor_sig = None
         return f
 
     def _find_cached_avatar(self, uid: int, face: str) -> str:
@@ -1776,7 +1866,7 @@ class MonitorGUI:
         local = self._find_cached_avatar(uid, face)
         key = (int(uid), px, local, os.path.getmtime(local) if local and os.path.exists(local) else 0)
         if key in self._avatar_img_cache:
-            return self._avatar_img_cache[key]
+            return key, self._avatar_img_cache[key]
         im = None
         if local and os.path.exists(local):
             try:
@@ -1784,20 +1874,9 @@ class MonitorGUI:
             except Exception:
                 im = None
         if im is None:
-            if face and key not in self._avatar_jobs_inflight:
-                self._avatar_jobs_inflight.add(key)
-                avatar_dir = self.paths["avatar_dir"]
-                def _dl():
-                    try:
-                        self.engine.bili.cache_avatar(face, avatar_dir, uid)
-                    except Exception:
-                        pass
-                    finally:
-                        self._avatar_jobs_inflight.discard(key)
-                        self._avatar_img_cache.clear()
-                        self.post_ui(lambda: self._refresh_anchors(True) if self._visible else None)
-                threading.Thread(target=_dl, daemon=True).start()
-            # 素色首字圆形占位（无彩色贴纸感）
+            if face:
+                self._submit_gui_avatar_job(uid, face)
+            # 素色首字圆形占位（字体对象缓存复用，不重复读盘加载字体）
             ss = px * 4
             im = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
             d = ImageDraw.Draw(im)
@@ -1805,21 +1884,21 @@ class MonitorGUI:
             fg_hex = C("text2")
             d.ellipse([0, 0, ss - 1, ss - 1], fill=bg_hex, outline=C("border2"), width=max(2, ss // 96))
             ch = (name or "·")[0]
-            fnt = self.font_spec.f(0, "medium")  # placeholder
             from PIL import ImageFont
-            pil_font = None
-            font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "SourceHanSansCN-Medium.otf")
-            try:
-                pil_font = ImageFont.truetype(font_path, int(ss * 0.44))
-            except Exception:
-                pil_font = ImageFont.load_default()
+            pil_font = self._avatar_pil_font_cache.get(ss)
+            if pil_font is None:
+                font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "SourceHanSansCN-Medium.otf")
+                try:
+                    pil_font = ImageFont.truetype(font_path, int(ss * 0.44))
+                except Exception:
+                    pil_font = ImageFont.load_default()
+                self._avatar_pil_font_cache[ss] = pil_font
             bbox = d.textbbox((0, 0), ch, font=pil_font)
             tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
             d.text(((ss - tw) / 2 - bbox[0], (ss - th) / 2 - bbox[1]), ch, font=pil_font, fill=fg_hex)
             out = ImageTk.PhotoImage(im.resize((px, px), Image.LANCZOS))
-            self._avatar_img_cache[key] = out
-            return out
-        # 圆形裁切真实头像
+            self._cache_put_avatar(key, out)
+            return key, out
         im = im.resize((px, px), Image.LANCZOS).convert("RGBA")
         mask = Image.new("L", (px * 4, px * 4), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, px * 4 - 1, px * 4 - 1), fill=255)
@@ -1827,10 +1906,82 @@ class MonitorGUI:
         out_im = Image.new("RGBA", (px, px), (0, 0, 0, 0))
         out_im.paste(im, (0, 0), mask)
         out = ImageTk.PhotoImage(out_im)
+        self._cache_put_avatar(key, out)
+        return key, out
+
+    def _cache_put_avatar(self, key, out):
+        if len(self._avatar_img_cache) >= 512:
+            for old_k in list(self._avatar_img_cache.keys())[:64]:
+                self._avatar_img_cache.pop(old_k, None)
         self._avatar_img_cache[key] = out
-        return out
+
+    def _submit_gui_avatar_job(self, uid: int, face: str):
+        uid = int(uid)
+        with self._avatar_pool_lock:
+            job_key = (uid, face)
+            if job_key in self._avatar_jobs_inflight:
+                return
+            self._avatar_jobs_inflight.add(job_key)
+            if self._avatar_pool is None:
+                import concurrent.futures
+                self._avatar_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="GuiAvatar"
+                )
+            pool = self._avatar_pool
+        avatar_dir = self.paths["avatar_dir"]
+
+        def _dl():
+            ok = False
+            try:
+                ok = bool(self.engine.bili.cache_avatar(face, avatar_dir, uid))
+            except Exception as e:
+                logger.debug("GUI 头像下载异常 uid=%s: %s", uid, e)
+            finally:
+                with self._avatar_pool_lock:
+                    self._avatar_jobs_inflight.discard(job_key)
+            if ok:
+                self.post_ui(lambda u=uid, f=face: self._on_gui_avatar_ready(u, f),
+                             tag=f"gui_avatar_{uid}", page="主播管理")
+
+        try:
+            pool.submit(_dl)
+        except Exception as e:
+            with self._avatar_pool_lock:
+                self._avatar_jobs_inflight.discard(job_key)
+            logger.debug("GUI 头像任务提交失败: %s", e)
+
+    def _on_gui_avatar_ready(self, uid: int, face: str):
+        """单个头像下载完成：只失效该 UID 的旧头像缓存并原位更新该行，绝不清空全部头像缓存。"""
+        if self._destroyed:
+            return
+        for k in list(self._avatar_img_cache.keys()):
+            if k[0] == uid:
+                self._avatar_img_cache.pop(k, None)
+        row = self._anchor_rows.get(uid)
+        if row is not None and row.winfo_exists():
+            self._update_anchor_avatar(row, row._anchor_data, force=True)
+
+    def _update_anchor_avatar(self, row, a: dict, force: bool = False):
+        uid = int(a["uid"])
+        av_px = S(44)
+        disp_name = a.get("custom_name") or a.get("name") or f"UID {uid}"
+        if not force:
+            # 常规刷新仅在 face 变化或尚未设置头像时重算（避免每次 tick 都做磁盘 glob/getmtime）
+            if row._av_face_sig == (uid, av_px, a.get("face") or "") and row.av_lbl.cget("image"):
+                return
+        else:
+            row._av_face_sig = None
+        av_key, av_ph = self._avatar_photo(uid, disp_name, a.get("face") or "", av_px)
+        row._av_face_sig = (uid, av_px, a.get("face") or "")
+        if force or getattr(row, "_av_photo_key", None) != av_key or not row.av_lbl.cget("image"):
+            row.av_lbl._photo_ref = av_ph
+            row.av_lbl.configure(image=av_ph)
+            row._av_photo_key = av_key
 
     def _refresh_anchors(self, force: bool = False):
+        """按 UID 复用主播行：只创建新增行、只销毁移除行、原位更新变化字段，分钟时长跳动零重建。"""
+        if not hasattr(self, "anchor_scroll") or not self.anchor_scroll.winfo_exists():
+            return
         anchors = self.db.list_anchors()
         kw = self.anchor_search.get().strip().lower() if hasattr(self, "anchor_search") else ""
         filt = self.anchor_filter.get() if hasattr(self, "anchor_filter") else "全部"
@@ -1849,78 +2000,156 @@ class MonitorGUI:
                 continue
             filtered.append(a)
 
-        now = time.time()
-        sig = (tuple((a["uid"], a.get("custom_name"), a["name"], a["enabled"], a["notify_start"],
-                      a["live_status"], a["title"], a["room_id"], a["face"], a["last_start_ts"],
-                      int(now // 60) if a["live_status"] == 1 else 0) for a in filtered), self._is_dark_eff)
         self.anchor_count_lbl.configure(text=f"共 {len(filtered)} 位符合条件（列表总计 {len(anchors)} 位）")
-        if not force and sig == self._last_anchor_sig:
-            return
-        self._last_anchor_sig = sig
-
         inner = self.anchor_scroll.inner
-        for child in list(inner.winfo_children()):
-            child.destroy()
-        tk.Frame(inner, bg=C("border2"), height=1).pack(fill="x")
-        if not filtered:
-            box = tk.Frame(inner, bg=C("surface"))
-            box.pack(pady=S(56))
-            tk.Label(box, text="没有符合条件的主播", font=F(13, "medium"), bg=C("surface"), fg=C("text2")).pack()
-            tk.Label(box, text="在上方粘贴 UID 或直播间链接添加，或切换筛选条件", font=F(12),
-                     bg=C("surface"), fg=C("text3")).pack(pady=(S(6), 0))
-            return
-        for a in filtered:
-            self._build_anchor_row(a)
+        desired_uids = [int(a["uid"]) for a in filtered]
+        desired_set = set(desired_uids)
 
-    def _build_anchor_row(self, a: dict):
-        uid = int(a["uid"])
+        # 1) 只有从数据库真正删除的主播才销毁其行控件；筛选/搜索未命中的行仅 pack_forget 留在池中复用
+        db_uids = {int(a["uid"]) for a in anchors}
+        for uid in list(self._anchor_rows.keys()):
+            if uid not in db_uids:
+                w = self._anchor_rows.pop(uid)
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+            elif uid not in desired_set:
+                w = self._anchor_rows[uid]
+                if str(w.winfo_manager()) == "pack":
+                    w.pack_forget()
+
+        # 2) 空列表占位（惰性创建一次，后续只 pack/pack_forget 切换，不反复销毁）
+        if not filtered:
+            if self._anchor_empty_box is None or not self._anchor_empty_box.winfo_exists():
+                box = tk.Frame(inner, bg=C("surface"))
+                tk.Label(box, text="没有符合条件的主播", font=F(13, "medium"), bg=C("surface"), fg=C("text2")).pack()
+                tk.Label(box, text="在上方粘贴 UID 或直播间链接添加，或切换筛选条件", font=F(12),
+                         bg=C("surface"), fg=C("text3")).pack(pady=(S(6), 0))
+                self._anchor_empty_box = box
+            if not self._anchor_empty_box.winfo_ismapped():
+                self._anchor_empty_box.pack(pady=S(56))
+            self._last_anchor_sig = None
+            return
+        if self._anchor_empty_box is not None and self._anchor_empty_box.winfo_ismapped():
+            self._anchor_empty_box.pack_forget()
+
+        # 3) 新增行创建 + 原位更新已有行
+        now = time.time()
+        for a in filtered:
+            uid = int(a["uid"])
+            row = self._anchor_rows.get(uid)
+            if row is None or not row.winfo_exists():
+                row = self._create_anchor_row(uid)
+                self._anchor_rows[uid] = row
+            self._update_anchor_row(row, a, now)
+
+        # 4) 仅在顺序发生变化时调整 pack 顺序（pack_forget/pack 不销毁控件与图片）
+        top_line = self._anchor_top_line
+        if top_line is not None and top_line.winfo_exists() and str(top_line.winfo_manager()) != "pack":
+            top_line.pack(fill="x", before=self._anchor_rows[desired_uids[0]] if desired_uids else None)
+        desired_widgets = [self._anchor_rows[u] for u in desired_uids]
+        row_set = set(self._anchor_rows.values())
+        current_widgets = [ch for ch in inner.pack_slaves() if ch in row_set]
+        # 映射回 uid 顺序比较，避免 set 遍历开销
+        cur_uids = [int(getattr(w, "_uid", -1)) for w in current_widgets]
+        if cur_uids != desired_uids or (top_line is not None and inner.winfo_children() and inner.winfo_children()[0] is not top_line):
+            if top_line is not None and top_line.winfo_exists():
+                top_line.pack_forget()
+                top_line.pack(fill="x")
+            for w in desired_widgets:
+                w.pack_forget()
+            for w in desired_widgets:
+                w.pack(fill="x")
+
+        self._last_anchor_sig = (tuple(desired_uids), self._is_dark_eff)
+
+    def _create_anchor_row(self, uid: int):
         bg = C("surface")
         row = tk.Frame(self.anchor_scroll.inner, bg=bg, height=S(78))
-        row.pack(fill="x")
+        row._uid = uid
+        row._anchor_data = {}
         row.pack_propagate(False)
         tk.Frame(row, bg=C("border1"), height=1).place(relx=0, rely=1.0, y=-1, relwidth=1.0, height=1)
 
-        # 右侧固定打包（保证永远不被文字挤压）
         acts = tk.Frame(row, bg=bg)
         acts.pack(side="right", padx=(S(8), S(10)))
-        for icon, tip, cmd, col, hfg in [
+        specs = [
             ("chev_up", "上移顺序", lambda u=uid: self._move_anchor(u, -1), "text2", None),
             ("chev_down", "下移顺序", lambda u=uid: self._move_anchor(u, 1), "text2", None),
-            ("external", "打开直播间", lambda r=a["room_id"], u=uid: self._open_live_room(r, u), "text2", None),
-            ("edit", "编辑备注 / 通知", lambda r=a: self._edit_anchor_dialog(r), "text2", None),
-            ("trash", "删除主播", lambda u=uid, n=(a.get("custom_name") or a["name"]): self._delete_anchor(u, n), "text3", C("red")),
-        ]:
+            ("external", "打开直播间", lambda r=row: self._open_live_room(r._anchor_data.get("room_id", 0), r._uid), "text2", None),
+            ("edit", "编辑备注 / 通知", lambda r=row: self._edit_anchor_dialog(dict(r._anchor_data)), "text2", None),
+            ("trash", "删除主播", lambda r=row: self._delete_anchor(r._uid, r._anchor_data.get("custom_name") or r._anchor_data.get("name") or str(r._uid)), "text3", C("red")),
+        ]
+        for icon, tip, cmd, col, hfg in specs:
             ib = uk.IconButton(acts, icon, cmd, size=29, icon_size=15, tooltip=tip, color_key=col, hover_fg=hfg)
             ib.pack(side="left", padx=S(1))
+        row._acts_frame = acts
 
         sw_box = tk.Frame(row, bg=bg)
         sw_box.pack(side="right", padx=(S(6), S(10)))
-        sw1 = uk.Switch(sw_box, value=bool(a["enabled"]),
-                        command=lambda v, u=uid: self._set_anchor_field(u, "enabled", 1 if v else 0))
+        sw1 = uk.Switch(sw_box, value=True, command=lambda v, u=uid: self._set_anchor_field(u, "enabled", 1 if v else 0))
         sw1.pack(side="left", padx=(S(2), S(5)), pady=S(27))
-        tk.Label(sw_box, text="监控", font=F(11.5), bg=bg, fg=C("text2")).pack(side="left", padx=(0, S(12)))
-        sw2 = uk.Switch(sw_box, value=bool(a["notify_start"]),
-                        command=lambda v, u=uid: self._set_anchor_field(u, "notify_start", 1 if v else 0))
+        lbl_mon = tk.Label(sw_box, text="监控", font=F(11.5), bg=bg, fg=C("text2"))
+        lbl_mon.pack(side="left", padx=(0, S(12)))
+        sw2 = uk.Switch(sw_box, value=True, command=lambda v, u=uid: self._set_anchor_field(u, "notify_start", 1 if v else 0))
         sw2.pack(side="left", padx=(0, S(5)), pady=S(27))
-        tk.Label(sw_box, text="通知", font=F(11.5), bg=bg, fg=C("text2")).pack(side="left")
+        lbl_ntf = tk.Label(sw_box, text="通知", font=F(11.5), bg=bg, fg=C("text2"))
+        lbl_ntf.pack(side="left")
+        row._sw_box = sw_box
+        row._sw1 = sw1
+        row._sw2 = sw2
+        row._lbl_mon = lbl_mon
+        row._lbl_ntf = lbl_ntf
 
-        # 左侧头像
-        disp_name = a.get("custom_name") or a.get("name") or f"UID {uid}"
-        av_px = S(44)
         av_lbl = tk.Label(row, bg=bg, bd=0, highlightthickness=0)
         av_lbl.pack(side="left", padx=(S(10), S(12)), pady=S(17))
-        av_ph = self._avatar_photo(uid, disp_name, a.get("face") or "", av_px)
-        av_lbl._photo_ref = av_ph
-        av_lbl.configure(image=av_ph)
+        row.av_lbl = av_lbl
+        row._av_face_sig = None
+        row._av_photo_key = None
 
-        # 中部弹性信息区
         mid = tk.Frame(row, bg=bg)
         mid.pack(side="left", fill="both", expand=True, padx=(0, S(6)), pady=S(6))
         line1 = tk.Frame(mid, bg=bg)
-        line1.pack(fill="x")
-        name_lbl = tk.Label(line1, text=disp_name, font=F(13, "medium"), bg=bg, fg=C("text"), anchor="w", bd=0)
+        name_lbl = tk.Label(line1, text="", font=F(13, "medium"), bg=bg, fg=C("text"), anchor="w", bd=0)
         name_lbl.pack(side="left")
-        uk.Tooltip(name_lbl, disp_name)
+        st_lbl = tk.Label(line1, text="", font=F(11.5), bg=bg, fg=C("text3"), anchor="w")
+        st_lbl.pack(side="left")
+        line1.pack_forget()
+        l1_h = max(line1.winfo_reqheight() or 0, F(13, "medium").metrics("linespace"))
+        l1_y = S(3)
+        line1.place(x=0, y=l1_y, relwidth=1.0, height=l1_h)
+        row._mid = mid
+        row._line1 = line1
+        row._name_lbl = name_lbl
+        row._st_lbl = st_lbl
+
+        lbl_sub = tk.Label(mid, text="", font=F(11.5), bg=bg, fg=C("text3"), anchor="w", bd=0)
+        lbl_sub.place(x=0, y=l1_y + l1_h + S(4), relwidth=1.0)
+        lbl_sub._full_sub = ""
+        def _fit_sub(e=None, lb=lbl_sub):
+            w = e.width if (e is not None and hasattr(e, "width")) else lb.winfo_width()
+            if w and w > 24:
+                full = getattr(lb, "_full_sub", "")
+                t = uk.fit_text(full, F(11.5), w - 4)
+                if lb.cget("text") != t:
+                    lb.configure(text=t)
+        lbl_sub._refit_sub = _fit_sub
+        lbl_sub.bind("<Configure>", _fit_sub)
+        row._lbl_sub = lbl_sub
+        row._sub_tip_txt = None
+        return row
+
+    def _update_anchor_row(self, row, a: dict, now: float):
+        row._anchor_data = dict(a)
+        uid = int(a["uid"])
+        bg = C("surface")
+        disp_name = a.get("custom_name") or a.get("name") or f"UID {uid}"
+
+        # 仅字段变化时才 configure
+        if row._name_lbl.cget("text") != disp_name:
+            row._name_lbl.configure(text=disp_name)
+            uk.set_tooltip(row._name_lbl, disp_name)
 
         ls = a["live_status"] if a["enabled"] else -2
         if ls == 1:
@@ -1933,29 +2162,35 @@ class MonitorGUI:
             st_txt, st_fg = "未开播", C("text3")
         else:
             st_txt, st_fg = "状态未知", C("text3")
-        tk.Label(line1, text=f"  ·  {st_txt}", font=F(11.5), bg=bg, fg=st_fg, anchor="w").pack(side="left")
+        full_st = f"  ·  {st_txt}"
+        if row._st_lbl.cget("text") != full_st:
+            row._st_lbl.configure(text=full_st)
+        if row._st_lbl.cget("fg") != st_fg:
+            row._st_lbl.configure(fg=st_fg)
 
-        line1.pack_forget()
-        l1_h = max(line1.winfo_reqheight() or 0, F(13, "medium").metrics("linespace"))
-        l1_y = S(3)
-        line1.place(x=0, y=l1_y, relwidth=1.0, height=l1_h)
+        row._sw1.set(bool(a["enabled"]))
+        row._sw2.set(bool(a["notify_start"]))
+
         if a["live_status"] == 1 and a["enabled"]:
             st_ts = a.get("last_start_ts") or a.get("session_first_seen") or 0
             time_part = f"已播 {now_dur(st_ts)}" if st_ts else "直播中"
             sub_txt = f"{a.get('title') or '（无标题）'}   ·   {time_part}"
         else:
             sub_txt = f"UID {uid} · 房间 {a['room_id']}   ·   {a.get('title') or '（暂无直播标题）'}"
-        lbl_sub = tk.Label(mid, text=sub_txt, font=F(11.5), bg=bg, fg=C("text3"), anchor="w", bd=0)
-        lbl_sub.place(x=0, y=l1_y + l1_h + S(4), relwidth=1.0)
-        lbl_sub._full_sub = sub_txt
-        def _fit_sub(e, full=sub_txt, lb=lbl_sub):
-            fnt = F(11.5)
-            if e.width > 24:
-                t = uk.fit_text(full, fnt, e.width - 4)
-                if lb.cget("text") != t:
-                    lb.configure(text=t)
-        lbl_sub.bind("<Configure>", _fit_sub)
-        uk.Tooltip(lbl_sub, sub_txt)
+        lb = row._lbl_sub
+        if lb._full_sub != sub_txt:
+            lb._full_sub = sub_txt
+            w = lb.winfo_width()
+            if w > 24:
+                lb.configure(text=uk.fit_text(sub_txt, F(11.5), w - 4))
+            else:
+                lb.configure(text=sub_txt)
+            if row._sub_tip_txt != sub_txt:
+                uk.set_tooltip(lb, sub_txt)
+                row._sub_tip_txt = sub_txt
+            lb.after_idle(lb._refit_sub)
+
+        self._update_anchor_avatar(row, a)
 
     def _set_anchor_field(self, uid: int, field: str, val: int):
         self.db.update_anchor(uid, {field: int(val)})
@@ -2102,12 +2337,14 @@ class MonitorGUI:
                           fg_key="text", x=12, y=10, relheight=20)
         ls_ts = r.get("last_seen_live_ts")
         hb = f"心跳 {time.strftime('%H:%M:%S', time.localtime(ls_ts))}" if ls_ts else "—"
-        uk.cell_label(c3, hb, 11.5, mono=False, fg_key="text3", x=12, y=32, relheight=20)
+        lbl_hb = uk.cell_label(c3, hb, 11.5, mono=False, fg_key="text3", x=12, y=32, relheight=20)
 
         # 5. 时长 + 依据
         c4 = cells[4]
         dur = now_dur(r.get("api_start_ts") or r.get("first_detected_ts")) if live else fmt_dur(r.get("duration_sec"))
-        uk.cell_label(c4, dur, 12.5, "regular", mono=True, fg_key="text", x=12, y=10, relheight=20)
+        lbl_dur = uk.cell_label(c4, dur, 12.5, "regular", mono=True, fg_key="text", x=12, y=10, relheight=20)
+        rf._hist_dur_lbl = lbl_dur
+        rf._hist_hb_lbl = lbl_hb
         basis = "接口时间" if r.get("duration_basis") == "api" else "检测时间"
         uk.cell_label(c4, basis, 11.5, fg_key="text3", x=12, y=32, relheight=20)
 
@@ -2142,13 +2379,38 @@ class MonitorGUI:
         uid = self._selected_hist_uid()
         date_s = self.hist_date_entry.get().strip() or None
         rows = self.db.list_sessions(uid=uid, date_str=date_s)
+        # 结构性签名不含在播心跳秒数与实时分钟时长：仅时长/心跳变化时走原位标签差分更新，不进入整表 set_rows
         sig = (uid, date_s, tuple((r["session_key"], r["title"], r["end_detected_ts"], r["notified"],
-                                   int(time.time() // 60) if r["end_detected_ts"] is None else 0) for r in rows),
+                                   r.get("api_start_ts"), r.get("duration_basis"),
+                                   r.get("duration_sec") if r["end_detected_ts"] is not None else 0) for r in rows),
                self._is_dark_eff)
         if not force and sig == self._last_history_sig:
+            self._update_live_history_labels(rows)
             return
         self._last_history_sig = sig
         self.hist_table.set_rows(rows, keep_page=True)
+
+    def _update_live_history_labels(self, rows: list[dict]):
+        """仅更新当前页可见的「直播中」行的时长与心跳文本，保留页码、选中行与全部控件实例。"""
+        ht = self.hist_table
+        ht.rows = list(rows)
+        by_key = {r["session_key"]: r for r in rows}
+        for rf in getattr(ht, "_row_frames", []):
+            r = by_key.get(rf._key)
+            if not r or r.get("end_detected_ts") is not None:
+                continue
+            rf._row_data = r
+            lb_dur = getattr(rf, "_hist_dur_lbl", None)
+            lb_hb = getattr(rf, "_hist_hb_lbl", None)
+            if lb_dur is not None and lb_dur.winfo_exists():
+                dur = now_dur(r.get("api_start_ts") or r.get("first_detected_ts"))
+                if lb_dur.cget("text") != dur:
+                    lb_dur.configure(text=dur)
+            if lb_hb is not None and lb_hb.winfo_exists():
+                ls_ts = r.get("last_seen_live_ts")
+                hb = f"心跳 {time.strftime('%H:%M:%S', time.localtime(ls_ts))}" if ls_ts else "—"
+                if lb_hb.cget("text") != hb:
+                    lb_hb.configure(text=hb)
 
     def _open_hist_row(self, key):
         for r in self.hist_table.rows:

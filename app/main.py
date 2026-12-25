@@ -105,6 +105,7 @@ class AppRuntime:
         avatar_dir = self.paths["avatar_dir"]
         self.engine = MonitorEngine(self.db, self.cfg, self.secrets, avatar_dir=avatar_dir)
         self.push_worker = PushWorker(self.db, self.cfg, self.secrets, self.engine.bark, tick_sec=1.0)
+        self.engine.push_worker = self.push_worker
 
         def _status_with_pid():
             ov = self.engine.get_overview()
@@ -122,6 +123,7 @@ class AppRuntime:
 
         actions = {
             "status": _status_with_pid,
+            "diagnostics": lambda: self.engine.get_diagnostics() if self.engine else {},
             "window_state": _window_state,
             "gui_page": lambda name: self.gui.post_ui(lambda: self.gui._show_page(name)) if (self.gui and name in ("监控概览", "主播管理", "直播历史", "推送记录", "程序设置")) else None,
             "open_gui": lambda: self.gui.show_window() if self.gui else None,

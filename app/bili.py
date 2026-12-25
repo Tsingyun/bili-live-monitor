@@ -7,6 +7,7 @@
      + 仅对在播主播补查轻量 room_init 获取精确开播时间戳与真实房间号，昵称/头像沿用本地缓存并定期慢同步。
 live_status: 0 未开播, 1 正式直播中, 2 轮播中, -1 未知。请求失败绝不当作未开播。
 """
+import collections
 import hashlib
 import logging
 import os
@@ -41,13 +42,23 @@ class BiliClient:
     def __init__(self, timeout: float = 10.0, batch_size: int = 30, session: requests.Session | None = None):
         self.timeout = timeout
         self.batch_size = batch_size
-        self.session = session or requests.Session()
-        self.session.headers.update({
+        self._main_thread_ident = threading.get_ident()
+        self._headers = {
             "User-Agent": UA,
             "Referer": "https://live.bilibili.com/",
             "Origin": "https://live.bilibili.com",
             "Accept": "application/json, text/plain, */*",
-        })
+        }
+        # requests.Session 非线程安全：主线程沿用 self.session（兼容外部 session 注入/包装），
+        # 其它工作线程通过 threading.local() 各自持有独立 Session，既隔离并发状态又保留连接复用。
+        self.session = session or requests.Session()
+        self.session.headers.update(self._headers)
+        self._tls = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._owned_sessions = [self.session]
+        self._closed = False
+
+        self._stats_lock = threading.Lock()
         self.last_latency_ms = 0
         self.last_error = ""
         self.last_status_code = 200
@@ -56,18 +67,98 @@ class BiliClient:
         self._ban_streak = 0
         self._master_sync_map: dict[int, float] = {}   # 降级模式下昵称头像慢同步时间
         self._lock = threading.Lock()
+        self._latencies_ms = collections.deque(maxlen=200)
+        self._perf = {
+            "request_count": 0, "avg_latency_ms": 0.0, "max_latency_ms": 0.0,
+            "batch_req_count": 0, "batch_avg_ms": 0.0, "fallback_req_count": 0, "fallback_avg_ms": 0.0,
+            "round_count": 0, "last_round_ms": 0.0, "avg_round_ms": 0.0, "max_round_ms": 0.0,
+            "batch_round_ms": 0.0, "fallback_round_ms": 0.0,
+        }
+
+    def _get_session(self) -> requests.Session:
+        if threading.get_ident() == self._main_thread_ident:
+            return self.session
+        s = getattr(self._tls, "session", None)
+        if s is None:
+            s = requests.Session()
+            s.headers.update(self._headers)
+            with self._sessions_lock:
+                if self._closed:
+                    # 客户端已关闭后仍有迟到调用时兜底用主 session 或临时新建短连接
+                    return s
+                self._owned_sessions.append(s)
+            self._tls.session = s
+        return s
+
+    def close(self):
+        with self._sessions_lock:
+            if self._closed:
+                return
+            self._closed = True
+            sessions = list(self._owned_sessions)
+            self._owned_sessions.clear()
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _record_request_latency(self, ms: int, status_code: int | None):
+        kind = getattr(self._tls, "req_kind", None)
+        with self._stats_lock:
+            self.last_latency_ms = int(ms)
+            self._latencies_ms.append(int(ms))
+            p = self._perf
+            p["request_count"] += 1
+            p["avg_latency_ms"] = round(p["avg_latency_ms"] + (ms - p["avg_latency_ms"]) / p["request_count"], 2)
+            if ms > p["max_latency_ms"]:
+                p["max_latency_ms"] = int(ms)
+            if kind == "batch":
+                p["batch_req_count"] += 1
+                p["batch_avg_ms"] = round(p["batch_avg_ms"] + (ms - p["batch_avg_ms"]) / p["batch_req_count"], 2)
+            elif kind == "fallback":
+                p["fallback_req_count"] += 1
+                p["fallback_avg_ms"] = round(p["fallback_avg_ms"] + (ms - p["fallback_avg_ms"]) / p["fallback_req_count"], 2)
+            if status_code is not None:
+                self.last_status_code = status_code
+
+    def _record_round(self, t0: float, mode: str):
+        ms = round((time.monotonic() - t0) * 1000.0, 2)
+        with self._stats_lock:
+            p = self._perf
+            p["round_count"] += 1
+            p["last_round_ms"] = ms
+            p["avg_round_ms"] = round(p["avg_round_ms"] + (ms - p["avg_round_ms"]) / p["round_count"], 2)
+            if ms > p["max_round_ms"]:
+                p["max_round_ms"] = ms
+            if mode == "fallback":
+                p["fallback_round_ms"] = ms
+            else:
+                p["batch_round_ms"] = ms
+
+    def get_perf_stats(self) -> dict:
+        with self._stats_lock:
+            d = dict(self._perf)
+            recent = list(self._latencies_ms)
+            d["recent_count"] = len(recent)
+            d["recent_avg_ms"] = round(sum(recent) / len(recent), 2) if recent else 0.0
+            d["batch_cooldown_until"] = self.batch_cooldown_until
+            d["last_mode"] = self.last_mode
+            return d
 
     def _request_json(self, method: str, url: str, **kwargs) -> dict:
         t0 = time.monotonic()
+        sess = self._get_session()
         try:
-            resp = self.session.request(method, url, timeout=(5, self.timeout), **kwargs)
+            resp = sess.request(method, url, timeout=(5, self.timeout), **kwargs)
         except requests.exceptions.Timeout as e:
+            self._record_request_latency(int((time.monotonic() - t0) * 1000), -1)
             raise BiliApiError(f"请求超时: {type(e).__name__}") from e
         except requests.exceptions.RequestException as e:
+            self._record_request_latency(int((time.monotonic() - t0) * 1000), -1)
             raise BiliApiError(f"网络连接异常: {type(e).__name__}: {e}") from e
-        finally:
-            self.last_latency_ms = int((time.monotonic() - t0) * 1000)
-        self.last_status_code = resp.status_code
+        ms = int((time.monotonic() - t0) * 1000)
+        self._record_request_latency(ms, resp.status_code)
         if resp.status_code in (412, 429):
             raise BiliApiError(f"接口限流/风控 HTTP {resp.status_code}", status_code=resp.status_code, rate_limited=True)
         if resp.status_code >= 500:
@@ -119,6 +210,14 @@ class BiliClient:
         }
 
     def _fetch_chunk(self, uids: list[int]) -> dict:
+        prev_kind = getattr(self._tls, "req_kind", None)
+        self._tls.req_kind = "batch"
+        try:
+            return self._fetch_chunk_inner(uids)
+        finally:
+            self._tls.req_kind = prev_kind
+
+    def _fetch_chunk_inner(self, uids: list[int]) -> dict:
         try:
             data = self._request_json("POST", BATCH_URL, json={"uids": [int(u) for u in uids]})
         except BiliApiError as e:
@@ -188,17 +287,27 @@ class BiliClient:
         }
 
     def _fallback_by_uids(self, uids: list[int], cached_profiles: dict | None) -> tuple[dict, dict]:
+        prev_kind = getattr(self._tls, "req_kind", None)
+        self._tls.req_kind = "fallback"
+        try:
+            return self._fallback_by_uids_inner(uids, cached_profiles)
+        finally:
+            self._tls.req_kind = prev_kind
+
+    def _fallback_by_uids_inner(self, uids: list[int], cached_profiles: dict | None) -> tuple[dict, dict]:
         cached_profiles = cached_profiles or {}
         results, failed = {}, {}
         now = time.time()
         # 限制并发为 3 且每个任务起始小错峰，避免瞬时并发触发 WAF
         def _job(i, u):
             time.sleep(min(1.0, 0.15 * (i % 4)))
-            last_sync = self._master_sync_map.get(int(u), 0)
+            with self._lock:
+                last_sync = self._master_sync_map.get(int(u), 0)
             sync_profile = (now - last_sync) > 1800  # 每 30 分钟慢同步一次昵称头像
             info = self._fallback_single(int(u), cached_profiles.get(int(u)), sync_profile)
             if sync_profile and info.get("uname"):
-                self._master_sync_map[int(u)] = now
+                with self._lock:
+                    self._master_sync_map[int(u)] = now
             return u, info
 
         if len(uids) == 1:
@@ -221,6 +330,13 @@ class BiliClient:
         return results, failed
 
     def get_status_by_uids(self, uids: list[int], cached_profiles: dict | None = None) -> tuple[dict, dict]:
+        rt0 = time.monotonic()
+        res, failed = self._get_status_by_uids_impl(uids, cached_profiles)
+        mode = self.last_mode or "batch"
+        self._record_round(rt0, "fallback" if mode == "fallback" else "batch")
+        return res, failed
+
+    def _get_status_by_uids_impl(self, uids: list[int], cached_profiles: dict | None = None) -> tuple[dict, dict]:
         """返回 (results_map, failed_map)。单批失败只影响该批 UID，自动熔断降级保证可用性。"""
         unique = []
         for u in uids:
@@ -233,7 +349,9 @@ class BiliClient:
         now = time.time()
 
         # 熔断冷却期内直接使用免登录降级通道
-        if now < self.batch_cooldown_until:
+        with self._lock:
+            cooldown_active = now < self.batch_cooldown_until
+        if cooldown_active:
             with self._lock:
                 self.last_mode = "fallback"
             res, failed = self._fallback_by_uids(unique, cached_profiles)
@@ -270,9 +388,11 @@ class BiliClient:
 
         if rate_limit_hit:
             # 批量触发风控：熔断冷却（10 分钟起翻倍，上限 60 分钟），对失败批次无缝走降级查询
-            self._ban_streak += 1
-            cooldown = min(3600, 600 * (2 ** min(self._ban_streak - 1, 3)))
-            self.batch_cooldown_until = now + cooldown
+            with self._lock:
+                self._ban_streak += 1
+                streak = self._ban_streak
+                cooldown = min(3600, 600 * (2 ** min(streak - 1, 3)))
+                self.batch_cooldown_until = now + cooldown
             logger.warning("批量接口触发风控，进入熔断冷却 %d 秒并自动切换免登录降级接口", cooldown)
             fb_res, fb_failed = self._fallback_by_uids(failed_chunks_uids, cached_profiles)
             results.update(fb_res)
@@ -280,7 +400,8 @@ class BiliClient:
             with self._lock:
                 self.last_mode = "mixed" if results else "fallback"
         else:
-            self._ban_streak = 0
+            with self._lock:
+                self._ban_streak = 0
             failed = {int(u): chunk_errors.get(int(u), "批量接口请求失败") for u in failed_chunks_uids if int(u) not in results}
             with self._lock:
                 self.last_mode = "batch_partial" if failed else "batch"
@@ -394,7 +515,7 @@ class BiliClient:
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
             return dest
         try:
-            r = self.session.get(face_url, timeout=(5, 8), headers={"Referer": "https://www.bilibili.com/"})
+            r = self._get_session().get(face_url, timeout=(5, 8), headers={"Referer": "https://www.bilibili.com/"})
             if r.status_code != 200:
                 return ""
             tmp = dest + ".tmp"

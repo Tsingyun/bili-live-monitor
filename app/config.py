@@ -36,6 +36,7 @@ DEFAULT_CONFIG = {
     "theme": "System",
     "log_retention_days": 14,
     "max_backoff_sec": 300,
+    "stuck_timeout_sec": 0,
 }
 
 # 数值型配置的合法范围
@@ -52,6 +53,7 @@ _RANGES = {
     "push_backoff_base_sec": (1, 600),
     "log_retention_days": (1, 365),
     "max_backoff_sec": (30, 86400),
+    "stuck_timeout_sec": (0, 600),
 }
 _ENUMS = {
     "bark_level": ("active", "timeSensitive", "passive", "critical"),
