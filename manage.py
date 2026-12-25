@@ -81,6 +81,12 @@ def create_shortcuts() -> list[str]:
     created.append(LNK_STOP)
     _make_shortcut(LNK_UNINSTALL, pyw, f'-X utf8 "{os.path.join(ROOT, "uninstall_gui.py")}"', ROOT, icon)
     created.append(LNK_UNINSTALL)
+    # 写入显式 AppUserModelID，保证任务栏按本软件 AUMID 匹配到 app.ico 图标而非 pythonw.exe
+    try:
+        from app.taskbar import ensure_taskbar_shortcuts
+        ensure_taskbar_shortcuts(ROOT, DESKTOP)
+    except Exception:
+        pass
     return created
 
 

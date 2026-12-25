@@ -229,6 +229,9 @@ def run_app(start_visible: bool, wait_mutex_sec: float = 0.0) -> int:
     set_process_dpi()
     home = ensure_dirs()
     paths = home
+    # 异步刷新开始菜单/桌面快捷方式上的 AUMID 与图标，供任务栏正确匹配图标
+    from app.taskbar import ensure_async
+    ensure_async(INSTALL_DIR)
 
     # 先建日志目录句柄用于 faulthandler
     os.makedirs(paths["log_dir"], exist_ok=True)
@@ -324,6 +327,9 @@ def main() -> int:
 
 
 def _main_inner() -> int:
+    # 必须在创建任何窗口前设置显式 AppUserModelID，避免任务栏按 pythonw.exe 分组显示 Python 图标
+    from app.taskbar import set_app_user_model_id
+    set_app_user_model_id()
     args = set(sys.argv[1:])
     if "--gui" in args:
         start_visible = True

@@ -65,17 +65,21 @@ def fit_text(text: str, font_spec, max_px: int) -> str:
     f = font_spec if isinstance(font_spec, tkfont.Font) else F(*font_spec)
     if max_px <= 12:
         return ""
-    if f.measure(text) <= max_px:
+    full_w = f.measure(text)
+    if full_w <= max_px:
         return text
     ell = "…"
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if f.measure(text[:mid] + ell) <= max_px:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo] + ell
+    ell_w = f.measure(ell)
+    target = max(8, max_px - ell_w - 2)
+    n = len(text)
+    # 先按整串平均字宽保守估算切点，再线性微调，比二分十几次 measure 快 3 倍以上
+    est = max(1, min(n, int(n * (target / max(1, full_w)) * 0.95)))
+    while est > 1 and f.measure(text[:est]) > target:
+        step = max(1, est // 8)
+        est = max(1, est - step)
+    while est < n and f.measure(text[:est + 1]) <= target:
+        est += 1
+    return text[:est] + ell
 
 
 def parent_bg(widget) -> str:
@@ -175,24 +179,30 @@ def pil_switch(w, h, t_pct, dark, primary, on_primary, thumb):
     return _pil_downsample(im, (w, h))
 
 
-def pil_surface_bg(w, h, r, fill):
-    """主画布左上圆角（仅左上 R 圆角，其余直角）4x 超采样抗锯齿底图。"""
-    w, h = max(2, int(w)), max(2, int(h))
-    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+def pil_surface_corner_patch(size_px: int, radius_px: float, fill: str, outer: str):
+    """主画布左上角圆角小贴片（固定极小尺寸、纯 RGB 不透明）。
+
+    画布自身背景色设为 surface，只有左上角 16px 圆角外侧需要露出 shell 色，
+    因此只需一块 size_px 见方的小贴片，窗口缩放时完全不需要重绘整张画布大图。
+    """
+    k = max(4, int(size_px))
     ss = 4
-    W, H = w * ss, h * ss
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    if r < 0.8:
-        return Image.new("RGBA", (w, h), _pil_hex_rgba(fill))
-    R = r * ss
-    pts = []
-    for i in range(65):
-        ang = math.radians(-90.0 - 90.0 * i / 64.0)
-        pts.extend([R + R * math.cos(ang), R + R * math.sin(ang)])
-    pts.extend([0, H, W, H, W, 0])
-    d = ImageDraw.Draw(im, "RGBA")
-    d.polygon(pts, fill=_pil_hex_rgba(fill))
-    return _pil_downsample(im, (w, h))
+    K = k * ss
+    R = max(0.0, min(float(radius_px), k)) * ss
+    im = Image.new("RGB", (K, K), _pil_hex_rgba(fill)[:3])
+    if R >= 1.0:
+        d = ImageDraw.Draw(im)
+        # 左上角圆弧外侧区域填 outer(shell) 色；圆心位于 (R, R)
+        pts = [(0.0, 0.0), (R, 0.0)]
+        for i in range(65):
+            ang = math.radians(-90.0 - 90.0 * i / 64.0)
+            pts.append((R + R * math.cos(ang), R + R * math.sin(ang)))
+        pts.append((0.0, 0.0))
+        d.polygon(pts, fill=_pil_hex_rgba(outer)[:3])
+        # 超采样边缘后缩小为清晰 RGB（无 alpha 通道，杜绝透明叠底）
+        small = im.resize((k, k), Image.Resampling.LANCZOS)
+        return small
+    return im.resize((k, k), Image.Resampling.LANCZOS)
 
 
 def canvas_set_img(c: tk.Canvas, item_id, x, y, pil_im, anchor="nw"):
@@ -338,7 +348,8 @@ class Button(tk.Canvas):
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._last_cfg_size = (0, 0)
+        self.bind("<Configure>", self._on_configure)
         if tooltip:
             Tooltip(self, tooltip)
 
@@ -348,6 +359,13 @@ class Button(tk.Canvas):
         tw = self._font.measure(self._text or "")
         iw = S(16) + S(7) if self._icon_name else 0
         self._w_logical = max(64, int(round((tw + iw + S(30)) / SCALE)))
+
+    def _on_configure(self, e):
+        sz = (int(e.width), int(e.height))
+        if e.width < 8 or sz == self._last_cfg_size:
+            return
+        self._last_cfg_size = sz
+        self._redraw()
 
     def _colors(self):
         kind = self._kind
@@ -460,10 +478,18 @@ class IconButton(tk.Canvas):
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw() if e.width >= 8 else None)
+        self._last_cfg_size = (int(self.winfo_width()), int(self.winfo_height()))
+        self.bind("<Configure>", self._on_configure)
         self._redraw()
         if tooltip:
             Tooltip(self, tooltip)
+
+    def _on_configure(self, e):
+        sz = (int(e.width), int(e.height))
+        if e.width < 8 or sz == self._last_cfg_size:
+            return
+        self._last_cfg_size = sz
+        self._redraw()
 
     def _redraw(self):
         super().configure(bg=parent_bg(self.master))
@@ -537,16 +563,21 @@ class Entry(tk.Canvas):
             w = self.winfo_reqwidth() or S(120)
             h = self.winfo_reqheight() or S(36)
         bc = border or (C("accent") if self.entry == self.focus_get() else C("border2"))
+        sig = (int(w), int(h), str(bc))
+        if getattr(self, "_frame_sig", None) == sig and self._poly is not None:
+            return
+        self._frame_sig = sig
         self._poly, self._bg_photo_ref = canvas_set_img(
             self, self._poly, 0, 0, pil_rr(w, h, S(8), C("surface"), outline=bc, ow=1.0))
         self.entry.place_configure(x=S(11), y=0, relheight=1.0, height=-S(6), relwidth=1.0, width=-S(22))
 
     def _on_cfg(self, e):
-        self.entry.configure(bg=C("surface"))
-        if self._ph_on:
-            self.entry.configure(fg=C("text3"))
-        elif self._placeholder and self.entry.get() != self._placeholder:
-            self.entry.configure(fg=C("text"))
+        bg = C("surface")
+        fg = C("text3") if (self._ph_on or (self._placeholder and self.entry.get() == self._placeholder)) else C("text")
+        if str(self.entry.cget("bg")) != bg:
+            self.entry.configure(bg=bg)
+        if str(self.entry.cget("fg")) != fg:
+            self.entry.configure(fg=fg)
         self._draw_frame(C("accent") if self.entry == self.focus_get() else C("border2"))
 
     def _show_placeholder(self):
@@ -615,7 +646,8 @@ class Switch(tk.Canvas):
                          highlightthickness=0, bd=0, cursor="hand2")
         self._redraw()
         self.bind("<ButtonRelease-1>", self._toggle)
-        self.bind("<Configure>", lambda e: self._draw_at(self._t) if self.winfo_width() >= 8 else None)
+        self._last_cfg_size = (0, 0)
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Destroy>", self._on_destroy)
 
     def _is_dark_pal(self) -> bool:
@@ -626,11 +658,23 @@ class Switch(tk.Canvas):
         except Exception:
             return False
 
+    def _on_configure(self, e):
+        sz = (int(e.width), int(e.height))
+        if e.width < 8 or sz == self._last_cfg_size:
+            return
+        self._last_cfg_size = sz
+        self._draw_at(self._t)
+
     def _draw_at(self, t: float):
-        super().configure(bg=parent_bg(self.master))
+        bg = parent_bg(self.master)
         w, h = self.winfo_width(), self.winfo_height()
         if w < 8 or h < 8:
             w, h = S(38), S(24)
+        sig = (int(w), int(h), int(round(t * 100)), self._is_dark_pal(), str(bg), self._value, str(C("primary")), str(C("thumb")))
+        if getattr(self, "_draw_sig", None) == sig and self._img_item is not None:
+            return
+        self._draw_sig = sig
+        super().configure(bg=bg)
         im = pil_switch(w, h, int(round(t * 100)), self._is_dark_pal(),
                         C("primary"), C("on_primary"), C("thumb"))
         self._img_item, self._photo_ref = canvas_set_img(self, self._img_item, w / 2, h / 2, im, anchor="center")
@@ -1063,10 +1107,13 @@ class SmoothScroll(tk.Frame):
         ch = self.canvas.winfo_height()
         total = self._total_h()
         if total <= ch + 2 or ch < 20:
-            self.canvas.itemconfigure(self._thumb, state="hidden")
+            if self.canvas.itemcget(self._thumb, "state") != "hidden":
+                self.canvas.itemconfigure(self._thumb, state="hidden")
             self._thumb_box = (0, 0, 0, 0)
+            self._thumb_sig = None
             return
-        self.canvas.itemconfigure(self._thumb, state="normal")
+        if self.canvas.itemcget(self._thumb, "state") != "normal":
+            self.canvas.itemconfigure(self._thumb, state="normal")
         cw = self.canvas.winfo_width()
         margin_y = S(6)
         track_h = max(20, ch - margin_y * 2)
@@ -1078,6 +1125,10 @@ class SmoothScroll(tk.Frame):
         self._thumb_box = (x1, top, x2, top + th)
         tw_px = max(2, int(round(x2 - x1)))
         th_px = max(6, int(round(th)))
+        sig = (tw_px, th_px, int(round(x1)), int(round(top)))
+        if getattr(self, "_thumb_sig", None) == sig:
+            return
+        self._thumb_sig = sig
         self._thumb, self._thumb_photo_ref = canvas_set_img(
             self.canvas, self._thumb, x1, top, pil_rr(tw_px, th_px, min(S(2.5), tw_px / 2.0), C("thumb")), anchor="nw")
         self.canvas.tag_raise(self._thumb)
@@ -1205,8 +1256,13 @@ class DataTable(tk.Frame):
                                command=self._next_page)
         self.next_btn.pack(side="left", padx=S(3))
 
-        self.header.bind("<Configure>", lambda e: self._relayout())
-        self.scroll.canvas.bind("<Configure>", lambda e: self.after_idle(self._relayout), add="+")
+        self._relayout_job = None
+        self._fit_job = None
+        self._resize_active = False
+        self._deferred_fit_ps = None
+        self._last_layout_dims = (0, 0)
+        self.header.bind("<Configure>", self._schedule_relayout, add="+")
+        self.scroll.canvas.bind("<Configure>", self._schedule_relayout, add="+")
         self.header_labels = []
         for col in self.columns:
             lbl = tk.Label(self.header, text=col["title"], font=F(12, "medium"), bg=C("shell"),
@@ -1219,6 +1275,18 @@ class DataTable(tk.Frame):
                                   bg=C("surface"), fg=C("text3"))
         self.empty_title.pack()
         self.empty_sub.pack(pady=(S(6), 0))
+
+    def _schedule_relayout(self, _e=None):
+        if self._relayout_job is not None:
+            try:
+                self.after_cancel(self._relayout_job)
+            except Exception:
+                pass
+        self._relayout_job = self.after(16, self._run_relayout_job)
+
+    def _run_relayout_job(self):
+        self._relayout_job = None
+        self._relayout()
 
     def set_key_fn(self, fn):
         self._key_fn = fn
@@ -1263,38 +1331,93 @@ class DataTable(tk.Frame):
         hw = self.header.winfo_width()
         if hw < 50:
             return
-        widths = self._compute_widths(hw - S(self.scroll._gutter))
-        self._col_widths = widths
         ch = self.scroll.canvas.winfo_height()
+        dims = (int(hw), int(ch))
+        if dims != self._last_layout_dims:
+            prev_dims = self._last_layout_dims
+            self._last_layout_dims = dims
+            import time as _t
+            now_m = _t.monotonic()
+            # 距上一次尺寸变化小于 0.25s 视为正在连续拖拽缩放；否则视为单次布局变化（初次显示/最大化）
+            self._in_continuous_resize = (prev_dims != (0, 0)) and ((now_m - getattr(self, '_last_dim_change_ts', 0.0)) < 0.25)
+            self._last_dim_change_ts = now_m
+            widths = self._compute_widths(hw - S(self.scroll._gutter))
+            widths_changed = (widths != self._col_widths)
+            self._col_widths = widths
+            x = S(4)
+            for i, col in enumerate(self.columns):
+                w = widths[i]
+                lbl = self.header_labels[i]
+                pad_l = S(12)
+                lbl.place_configure(x=x + pad_l, y=0, width=max(20, w - pad_l - S(10)), height=S(38))
+                x += w
+            if widths_changed:
+                # 仅调整已有单元格宽度，不销毁重建控件
+                for rf in self._row_frames:
+                    try:
+                        cells = rf._cells
+                        cx = S(4)
+                        for i, cf in enumerate(cells):
+                            cf.place_configure(x=cx, width=widths[i], relheight=1.0)
+                            cx += widths[i]
+                    except Exception:
+                        pass
+        # 窗口高度变化导致每页行数变化时做 180ms 防抖：
+        # 连续拖拽缩放过程中不反复销毁重建全部行控件（杜绝卡顿与大块闪烁），松手稳定后再刷新一次
         if ch >= S(200) and not self._in_set_rows:
             fit_ps = max(3, (ch - S(6)) // max(1, S(self.row_h)))
+            if self._resize_active:
+                # 按住边缘把手拖拽期间：列宽照常实时跟随，但冻结行数绝不重建（彻底防卡顿闪烁）
+                self._deferred_fit_ps = fit_ps
+                return
             if fit_ps != self.page_size:
                 self.page_size = fit_ps
                 if self.rows:
-                    self.after_idle(self._repaginate_fit)
-        x = S(4)
-        for i, col in enumerate(self.columns):
-            w = widths[i]
-            lbl = self.header_labels[i]
-            pad_l = S(12)
-            lbl.place(x=x + pad_l, y=0, width=max(20, w - pad_l - S(10)), height=S(38))
-            x += w
-        # 已渲染行同步列宽（仅 place 尺寸变化，不触发内容重排）
-        for rf in self._row_frames:
-            try:
-                cells = rf._cells
-                cx = S(4)
-                for i, cf in enumerate(cells):
-                    cf.place_configure(x=cx, width=widths[i], relheight=1.0)
-                    cx += widths[i]
-            except Exception:
-                pass
+                    if self._fit_job is not None:
+                        try:
+                            self.after_cancel(self._fit_job)
+                        except Exception:
+                            pass
+                    if getattr(self, '_in_continuous_resize', False):
+                        # 连续拖拽中：等停止拖拽 200ms 后再统一重建一次行，拖拽过程只实时调列宽
+                        self._fit_job = self.after(200, self._repaginate_fit_debounced)
+                    else:
+                        # 初次显示/最大化/还原：下一拍立即精确补齐行数
+                        self._fit_job = self.after(20, self._repaginate_fit_debounced)
+
+    def set_resize_active(self, active: bool):
+        """由主窗口缩放手柄调用：拖拽期间挂起分页重建，松手后按最终高度一次精确适配。"""
+        self._resize_active = bool(active)
+        if not active:
+            if self._fit_job is not None:
+                try:
+                    self.after_cancel(self._fit_job)
+                except Exception:
+                    pass
+                self._fit_job = None
+            self._deferred_fit_ps = None
+            self._relayout()
+            if self.rows:
+                ch = self.scroll.canvas.winfo_height()
+                if ch >= S(200):
+                    fit_ps = max(3, (ch - S(6)) // max(1, S(self.row_h)))
+                    if fit_ps != self.page_size:
+                        self.page_size = fit_ps
+                        self.set_rows(self.rows, keep_page=True)
+
+    def _repaginate_fit_debounced(self):
+        self._fit_job = None
+        self._repaginate_fit()
 
     def _repaginate_fit(self):
         if not self._in_set_rows and self.rows and self.winfo_exists():
             self.set_rows(self.rows, keep_page=True)
 
     def set_rows(self, rows, keep_page=True):
+        # 渲染前按当前视口高度同步计算每页容量，确保一次渲染即精确满页，不先多渲染再裁切
+        ch_now = self.scroll.canvas.winfo_height()
+        if ch_now >= S(200) and not self._in_set_rows:
+            self.page_size = max(3, (ch_now - S(6)) // max(1, S(self.row_h)))
         self._in_set_rows = True
         if not keep_page:
             self.page = 0
@@ -1437,20 +1560,18 @@ def cell_label(parent, text, font_size=12.5, weight="regular", mono=False, fg_ke
     lbl = tk.Label(parent, text=text, font=fnt, bg=parent_bg(parent), fg=fg,
                    anchor=anchor, justify="left", bd=0)
     top = y if y is not None else 0
-    h = -top - S(2) if relheight is not None else S(22)
-    lbl.place(x=S(x), y=S(top) if y is not None else None, width=10, height=10)
-    # 使用 place relwidth 跟随单元格宽度
-    lbl.place_forget()
     if y is None:
         lbl.place(x=S(x), y=0, relwidth=1.0, width=-S(x + pad_right), relheight=1.0, anchor="nw")
     else:
-        lbl.place(x=S(x), y=S(y), relwidth=1.0, width=-S(x + pad_right), height=S(relheight or 20), anchor=anchor)
+        # 高度取设定值与字体实际 linespace+4 的最大值，保证任何字号下笔画上下绝不裁切
+        lbl_h = max(S(relheight or 20), int(fnt.metrics("linespace")) + S(4))
+        lbl.place(x=S(x), y=S(y), relwidth=1.0, width=-S(x + pad_right), height=lbl_h, anchor=anchor)
     state = {"last": -1}
     full = str(text or "")
 
     def refit(_e=None):
         w = lbl.winfo_width()
-        if w < 12 or abs(w - state["last"]) < 3:
+        if w < 12 or (state["last"] >= 0 and abs(w - state["last"]) < 6):
             return
         state["last"] = w
         lbl.configure(text=fit_text(full, fnt, w - S(2)))

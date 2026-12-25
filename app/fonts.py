@@ -1,10 +1,15 @@
-"""开源字体私有加载（思源黑体 CN + JetBrains Mono）。
+"""开源字体私有加载（HarmonyOS Sans SC + JetBrains Mono）。
 
 - 使用 Windows GDI AddFontResourceExW(FR_PRIVATE) 仅对当前进程生效，
   无需管理员权限、不修改系统字体目录、不在卸载后残留。
-- 字体文件位于项目 assets/fonts/（SIL Open Font License 1.1）。
-- 若文件缺失或加载失败，自动降级到 HarmonyOS Sans SC / Noto Sans SC /
-  Microsoft YaHei UI 与 Consolas，保证界面永远可用。
+- 主界面字体选用 HarmonyOS Sans SC 官方 TTF（TrueType glyf 轮廓）。
+  相比 CFF PostScript 轮廓的 OTF，它在 Windows GDI 下的小字号抗锯齿
+  更饱满清晰，不易出现横笔过细、断笔发虚的问题。
+- 字体文件位于项目 assets/fonts/：
+  HarmonyOS Sans Fonts 按 HarmonyOS Sans Fonts License Agreement 授权，
+  随软件未修改原样捆绑分发（许可全文见 assets/fonts/LICENSE-HarmonyOS-Sans.txt，
+  软件 README 中已作显著声明）；JetBrains Mono 按 SIL OFL 1.1 授权。
+- 若文件缺失或加载失败，自动降级到 思源黑体 CN / Microsoft YaHei UI 与 Consolas。
 """
 from __future__ import annotations
 
@@ -24,9 +29,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT_DIR = os.path.join(PROJECT_ROOT, "assets", "fonts")
 
 _FONT_FILES = (
-    "SourceHanSansCN-Regular.otf",
-    "SourceHanSansCN-Medium.otf",
-    "SourceHanSansCN-Bold.otf",
+    "HarmonyOS_Sans_SC_Regular.ttf",
+    "HarmonyOS_Sans_SC_Medium.ttf",
+    "HarmonyOS_Sans_SC_Bold.ttf",
     "JetBrainsMono-Regular.ttf",
     "JetBrainsMono-Medium.ttf",
 )
@@ -79,24 +84,46 @@ def _tk_family_exists(root, family: str) -> bool:
 
 
 class FontSpec:
-    """统一的字体族与字重映射；字号一律用负像素值精确指定物理像素。"""
+    """统一的字体族与字重映射；字号一律用负像素值精确指定物理像素。
+
+    2K 小字号可读性策略：
+    - 最小物理字号兜底 14px，避免 11*1.226=13.486 被 round 成 13px 造成过细断层；
+    - 14px 及以下的小字正文字重自动用 Medium(500) 增强笔画饱和度（防发灰断笔）；
+    - 15px 及以上正文 regular 使用 Regular(400) 保持清爽层次；
+    - medium / bold 分别映射到独立的 Medium / Bold 字体家族，避免合成粗体糊字。
+    """
+
+    MIN_UI_PX = 14
 
     def __init__(self, root, scale: float):
         self.root = root
         self.scale = float(scale)
 
-        if _tk_family_exists(root, "思源黑体 CN"):
+        self.ui_medium_separate = True
+        self.ui_bold_separate = True
+
+        if _tk_family_exists(root, "HarmonyOS Sans SC"):
+            self.ui = "HarmonyOS Sans SC"
+            self.ui_medium = "HarmonyOS Sans SC Medium"
+            self.ui_bold = "HarmonyOS Sans SC Bold"
+        elif _tk_family_exists(root, "思源黑体 CN"):
             self.ui = "思源黑体 CN"
             self.ui_medium = "思源黑体 CN Medium" if _tk_family_exists(root, "思源黑体 CN Medium") else self.ui
-        elif _tk_family_exists(root, "HarmonyOS Sans SC"):
-            self.ui = "HarmonyOS Sans SC"
-            self.ui_medium = "HarmonyOS Sans SC Medium" if _tk_family_exists(root, "HarmonyOS Sans SC Medium") else self.ui
+            self.ui_bold = self.ui
+            self.ui_bold_separate = False
+            self.ui_medium_separate = self.ui_medium != self.ui
         elif _tk_family_exists(root, "Noto Sans SC"):
             self.ui = "Noto Sans SC"
             self.ui_medium = "Noto Sans SC Medium" if _tk_family_exists(root, "Noto Sans SC Medium") else self.ui
+            self.ui_bold = self.ui
+            self.ui_bold_separate = False
+            self.ui_medium_separate = self.ui_medium != self.ui
         else:
             self.ui = "Microsoft YaHei UI"
             self.ui_medium = self.ui
+            self.ui_bold = self.ui
+            self.ui_medium_separate = False
+            self.ui_bold_separate = False
 
         if _tk_family_exists(root, "JetBrains Mono"):
             self.mono = "JetBrains Mono"
@@ -106,16 +133,24 @@ class FontSpec:
             self.mono_medium = self.mono
 
     def px(self, value: float) -> int:
-        return max(8, int(round(value * self.scale)))
+        return max(self.MIN_UI_PX, int(round(value * self.scale)))
 
     def f(self, size: float, weight: str = "regular", mono: bool = False):
         """返回 Tk 字体元组；负号确保按物理像素渲染，不受系统 DPI 二次缩放。"""
         sz = -self.px(size)
         if mono:
-            fam = self.mono_medium if weight in ("medium", "bold") else self.mono
-            return (fam, sz) if weight != "bold" or fam != self.mono else (fam, sz, "bold")
-        if weight == "medium":
-            return (self.ui_medium, sz)
+            if weight == "medium":
+                return (self.mono_medium, sz)
+            if weight == "bold":
+                return (self.mono_medium, sz) if self.mono_medium != self.mono else (self.mono, sz, "bold")
+            return (self.mono, sz)
         if weight == "bold":
+            if self.ui_bold_separate:
+                return (self.ui_bold, sz)
             return (self.ui, sz, "bold")
+        if weight == "medium":
+            return (self.ui_medium, sz) if self.ui_medium_separate else (self.ui, sz, "bold")
+        # regular 小字补偿：14px 及以下使用 Medium 字重保证笔画清晰完整
+        if sz >= -14 and self.ui_medium_separate:
+            return (self.ui_medium, sz)
         return (self.ui, sz)

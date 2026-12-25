@@ -104,7 +104,7 @@ Bark 是一个免费的 iPhone 推送 App，本程序靠它把消息送到你手
 - **通知级别**：默认 `active`；如果 iPhone 开了专注模式怕漏提醒，改成 `timeSensitive`（可穿透专注模式）。
 - **下播通知 / 标题变更通知 / 故障提醒**：默认都关着，避免太吵；需要再按需打开。
 - **深/浅色主题**：可选「跟随系统 / 浅色 / 深色」。
-- **界面与窗口**：无边框自绘窗口栏（右上角主题切换 / 最小化 / 最大化 / 关闭融入顶栏），双击顶栏最大化、拖动顶栏移动、拖边缘缩放；点 × 只是隐藏到托盘。内置开源 **思源黑体 CN + JetBrains Mono**（SIL OFL 许可，随程序自带无需安装），全窗口统一 5px 细滚动条与平滑滚轮。
+- **界面与窗口**：无边框自绘窗口栏（右上角主题切换 / 最小化 / 最大化 / 关闭融入顶栏），双击顶栏最大化、拖动顶栏移动、拖边缘缩放；点 × 只是隐藏到托盘。内置 **HarmonyOS Sans SC + JetBrains Mono**（随程序自带无需安装；主界面字体采用 TrueType 轮廓，专门优化 2K 屏小字号的笔画饱满度与清晰度），全窗口统一 5px 细滚动条与平滑滚轮。
 - **配置导入导出**：导出的 JSON **不含 Bark 密钥**，可以放心备份或发给别人当模板。
 
 ---
@@ -162,8 +162,8 @@ Windows 有时会把不常用图标折叠进托盘的 `^` 箭头里，点开找�
 ```
 BiliLiveMonitor\
 ├── scripts\              # 新手一键脚本：安装 / 打开界面 / 停止 / 卸载
-├── app\                  # 程序源码（main、monitor、bili、bark、db、gui、ui_kit、fonts、tray…）
-├── assets\fonts\         # 随附的开源字体：思源黑体 CN、JetBrains Mono（含 SIL OFL 许可文本）
+├── app\                  # 程序源码（main、monitor、bili、bark、db、gui、ui_kit、fonts、taskbar、tray…）
+├── assets\fonts\         # 随附字体：HarmonyOS Sans SC、JetBrains Mono（含各自许可协议全文）
 ├── data\                 # SQLite 数据库、头像缓存等（请勿手动删除）
 ├── logs\                 # 运行日志，按天轮转，默认保留 14 天
 ├── config.json           # 配置（不含密钥明文）
@@ -171,6 +171,8 @@ BiliLiveMonitor\
 ├── uninstall_gui.py      # 图形化卸载向导
 └── requirements.txt      # Python 依赖清单
 ```
+
+> **字体许可声明**：本软件随附并使用了 **HarmonyOS Sans Fonts**（HarmonyOS Sans SC，版权所有 Copyright 2021 Huawei Device Co., Ltd.）。字体文件依据 HarmonyOS Sans Fonts License Agreement 以未修改原样随本软件捆绑分发（许可全文见 `assets/fonts/LICENSE-HarmonyOS-Sans.txt`）；等宽字体 JetBrains Mono 按 SIL Open Font License 1.1 授权（`assets/fonts/OFL-JetBrainsMono.txt`）。
 
 **更新版本但保留数据**：只替换 `app\`、`manage.py`、`uninstall_gui.py`、`scripts\` 等代码文件，**不要覆盖 `data\` 和 `config.json`**，然后右键托盘图标点「重启程序」即可。依赖有变化时执行 `.venv\Scripts\python.exe -m pip install -r requirements.txt`。
 

@@ -219,12 +219,29 @@ class StatusDot(tk.Canvas):
         super().__init__(master, bg=self._bg, width=S(size + 4), height=S(size + 4),
                          highlightthickness=0, bd=0)
         self._draw()
+        self.bind("<Configure>", self._recenter, add="+")
 
     def _draw(self):
-        super().configure(bg=self._bg)
-        w = S(self._sz + 4)
+        bg = self._bg
+        if str(self.cget("bg")) != bg:
+            super().configure(bg=bg)
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w < 4 or h < 4:
+            w = h = S(self._sz + 4)
         im = uk.pil_circle(max(2, S(self._sz)), self._color)
-        self._item, self._photo_ref = uk.canvas_set_img(self, self._item, w / 2, w / 2, im, anchor="center")
+        self._item, self._photo_ref = uk.canvas_set_img(self, self._item, w / 2, h / 2, im, anchor="center")
+
+    def _recenter(self, _e=None):
+        if self._item is None:
+            return
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w >= 4 and h >= 4:
+            self.coords(self._item, w / 2, h / 2)
+
+    def bind_recenter(self):
+        self.bind("<Configure>", self._recenter, add="+")
 
     def set_color(self, color):
         if color != self._color:
@@ -419,17 +436,11 @@ class MonitorGUI:
             if root_title != "B站直播监控助手":
                 self.root.title("B站直播监控助手")
 
-            # 应用图标同步到任务栏与 Alt-Tab
+            # 应用 AUMID 与图标（窗口类图标 + WM_SETICON + 窗口 PropertyStore AUMID，句柄缓存复用不泄漏）
             icon_path = self.paths.get("icon_path") or os.path.join(paths_home(self.paths), "app.ico")
-            if os.path.exists(icon_path):
-                u32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
-                                          ctypes.c_int, ctypes.c_int, wintypes.UINT]
-                u32.LoadImageW.restype = wintypes.HANDLE
-                u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-                for cx in (32, 16):
-                    hicon = u32.LoadImageW(None, icon_path, 1, cx, cx, 0x0010)
-                    if hicon:
-                        u32.SendMessageW(hwnd, 0x0080, 1 if cx == 32 else 0, hicon)
+            from app.taskbar import apply_window_identity, set_app_user_model_id
+            set_app_user_model_id()
+            apply_window_identity(hwnd, icon_path)
 
             try:
                 import ctypes as _ct
@@ -554,13 +565,17 @@ class MonitorGUI:
         mk("ne", "size_ne_sw")
         mk("sw", "size_ne_sw")
         mk("se", "size_nw_se")
-        self.sidebar.bind("<Configure>", lambda e: self._sync_grip_layout(), add="+")
-        self.root.bind("<Configure>", lambda e: self._sync_grip_layout(), add="+")
+        # 把手全部使用相对定位由 Tk 自动跟随窗口尺寸；仅侧栏宽度变化时同步一次底边分段位置
+        self._last_sidebar_w = 0
+        self.sidebar.bind("<Configure>", self._sync_grip_layout, add="+")
         self._place_grips()
 
-    def _sync_grip_layout(self):
+    def _sync_grip_layout(self, _e=None):
         try:
-            self.root.after_idle(self._place_grips_now)
+            sw_w = self.sidebar.winfo_width()
+            if sw_w > 0 and abs(sw_w - getattr(self, "_last_sidebar_w", 0)) > 2:
+                self._last_sidebar_w = sw_w
+                self.after_idle(self._place_grips_now)
         except Exception:
             pass
 
@@ -572,36 +587,56 @@ class MonitorGUI:
             return
         try:
             sw_w = max(80, self.sidebar.winfo_width())
+            self._last_sidebar_w = self.sidebar.winfo_width()
             ch_h = S(44)
             c_shell = C("shell")
             c_surf = C("surface")
-            for g in self._grip_widgets.values():
-                g.place_forget()
             if self._maximized:
+                for g in self._grip_widgets.values():
+                    if str(g.winfo_manager()) == "place":
+                        g.place_forget()
                 return
-            gw = {}
-            # 左、上、下左：均在 shell 底色区域（顶栏+侧栏同色）
-            gw["n"] = (dict(x=0, y=0, relwidth=1.0, width=0, height=4), c_shell)
-            gw["w"] = (dict(x=0, y=0, width=4, relheight=1.0, height=0), c_shell)
-            gw["sw"] = (dict(x=0, rely=1.0, y=-10, width=10, height=10), c_shell)
-            gw["nw"] = (dict(x=0, y=0, width=10, height=10), c_shell)
-            gw["ne"] = (dict(relx=1.0, x=-10, y=0, width=10, height=10), c_shell)
-            # 右侧与下右：在 surface 白色画布区域
-            gw["e"] = (dict(relx=1.0, x=-4, y=ch_h, width=4, relheight=1.0, height=-ch_h - 10), c_surf)
-            gw["se"] = (dict(relx=1.0, x=-10, rely=1.0, y=-10, width=10, height=10), c_surf)
-            gw["s"] = (dict(x=sw_w, rely=1.0, y=-4, width=max(10, self.root.winfo_width() - sw_w), height=4), c_surf)
-            gw["s_left"] = (dict(x=0, rely=1.0, y=-4, width=sw_w, height=4), c_shell)
-            for k, v in gw.items():
-                if v is None or k not in self._grip_widgets:
-                    continue
-                place_kw, col = v
-                self._grip_widgets[k].configure(bg=col)
-                self._grip_widgets[k].place(**place_kw)
-                self._grip_widgets[k].lift()
+            # 左侧/上侧/左上为 shell 色，右侧/下右为 surface 色；全部相对定位一次放置后不再重排
+            gw = {
+                "n": (dict(x=0, y=0, relwidth=1.0, width=0, height=4), c_shell),
+                "w": (dict(x=0, y=0, width=4, relheight=1.0, height=0), c_shell),
+                "sw": (dict(x=0, rely=1.0, y=-10, width=10, height=10), c_shell),
+                "nw": (dict(x=0, y=0, width=10, height=10), c_shell),
+                "ne": (dict(relx=1.0, x=-10, y=0, width=10, height=10), c_shell),
+                "e": (dict(relx=1.0, x=-4, y=ch_h, width=4, relheight=1.0, height=-ch_h - 10), c_surf),
+                "se": (dict(relx=1.0, x=-10, rely=1.0, y=-10, width=10, height=10), c_surf),
+                "s": (dict(x=sw_w, rely=1.0, y=-4, relwidth=1.0, width=-sw_w, height=4), c_surf),
+                "s_left": (dict(x=0, rely=1.0, y=-4, width=sw_w, height=4), c_shell),
+            }
+            for k, (place_kw, col) in gw.items():
+                wgt = self._grip_widgets[k]
+                if str(wgt.cget("bg")) != col:
+                    wgt.configure(bg=col)
+                if str(wgt.winfo_manager()) != "place":
+                    wgt.place(**place_kw)
+                    wgt.lift()
+                else:
+                    wgt.place_configure(**place_kw)
         except Exception:
             pass
 
+    def _set_tables_resize_active(self, active: bool):
+        for pg in self.pages.values():
+            stack = [pg]
+            while stack:
+                w = stack.pop()
+                if isinstance(w, uk.DataTable):
+                    try:
+                        w.set_resize_active(active)
+                    except Exception:
+                        pass
+                try:
+                    stack.extend(w.winfo_children())
+                except Exception:
+                    pass
+
     def _resize_start(self, e, edge):
+        self._set_tables_resize_active(True)
         self._resize_state = (edge, e.x_root, e.y_root, self.root.winfo_x(), self.root.winfo_y(),
                               self.root.winfo_width(), self.root.winfo_height())
 
@@ -622,12 +657,43 @@ class MonitorGUI:
         if "n" in edge:
             h = max(minh, h0 - dy)
             y = y0 + (h0 - h)
-        self.root.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+        self._pending_geom = (int(x), int(y), int(w), int(h))
+        if getattr(self, "_resize_job", None) is None:
+            self._resize_job = self.root.after(15, self._flush_resize)
+
+    def _flush_resize(self):
+        self._resize_job = None
+        geom = getattr(self, "_pending_geom", None)
+        if not geom:
+            return
+        x, y, w, h = geom
+        try:
+            u32 = ctypes.windll.user32
+            u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS(0x0100)：不拷贝拉伸旧像素，彻底消除拖拽缩放撕裂
+            u32.SetWindowPos(wintypes.HWND(self.hwnd), None, x, y, w, h, 0x0004 | 0x0010 | 0x0100)
+        except Exception:
+            try:
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+            except Exception:
+                pass
 
     def _resize_end(self, _e):
-        self._resize_state = None
+        self._set_tables_resize_active(False)
+        if hasattr(self, "_resize_state"):
+            self._resize_state = None
+        job = getattr(self, "_resize_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._resize_job = None
+        self._flush_resize()
+        self._restore_geom = (self.root.winfo_width(), self.root.winfo_height(),
+                              self.root.winfo_x(), self.root.winfo_y())
 
-    # ---------------- 主题与外壳构建 ----------------
     def _effective_dark(self, mode: str | None = None) -> bool:
         m = mode or self.cfg.get("theme", "System")
         if m == "Dark":
@@ -756,7 +822,6 @@ class MonitorGUI:
 
         self.surface_canvas = tk.Canvas(main_wrap, bg=C("shell"), highlightthickness=0, bd=0)
         self.surface_canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        self.surface_canvas.bind("<Configure>", lambda e: self._draw_surface_bg())
 
         self.page_host = tk.Frame(main_wrap, bg=C("surface"))
         self.page_host.place(x=0, y=S(16), relwidth=1, relheight=1, height=-S(16))
@@ -810,16 +875,39 @@ class MonitorGUI:
             btn.configure(height=height)
         return btn
 
+    def _draw_surface_bg_guard(self):
+        pass
+
     def _draw_surface_bg(self):
         c = self.surface_canvas
-        w = c.winfo_width()
-        h = c.winfo_height()
-        if w < 10 or h < 10:
+        r = float(self._surface_radius)
+        fill = C("surface")
+        outer = C("shell")
+        sig = (int(round(r)), fill, outer)
+        if getattr(self, "_surface_sig", None) == sig:
             return
-        c.delete("all")
-        r = float(min(self._surface_radius, w / 2, h / 2))
-        im = uk.pil_surface_bg(w, h, r, C("surface"))
-        self._surface_photo_item, self._surface_photo_ref = uk.canvas_set_img(c, None, 0, 0, im, anchor="nw")
+        self._surface_sig = sig
+        try:
+            c.configure(bg=fill)
+        except Exception:
+            pass
+        if r < 0.8:
+            if getattr(self, "_surface_photo_item", None) is not None:
+                try:
+                    c.itemconfigure(self._surface_photo_item, state="hidden")
+                except Exception:
+                    pass
+            return
+        pad_px = max(6, int(r + S(2)))
+        im = uk.pil_surface_corner_patch(pad_px, r, fill, outer)
+        item, ph = uk.canvas_set_img(c, getattr(self, "_surface_photo_item", None), 0, 0, im, anchor="nw")
+        self._surface_photo_item = item
+        self._surface_photo_ref = ph
+        try:
+            c.itemconfigure(self._surface_photo_item, state="normal")
+            c.tag_lower(self._surface_photo_item)
+        except Exception:
+            pass
 
     def _build_sidebar_content(self):
         for w in list(self.sidebar.winfo_children()):
@@ -1583,7 +1671,7 @@ class MonitorGUI:
 
         # 中部弹性信息区
         mid = tk.Frame(row, bg=bg)
-        mid.pack(side="left", fill="both", expand=True, padx=(0, S(6)), pady=S(12))
+        mid.pack(side="left", fill="both", expand=True, padx=(0, S(6)), pady=S(6))
         line1 = tk.Frame(mid, bg=bg)
         line1.pack(fill="x")
         name_lbl = tk.Label(line1, text=disp_name, font=F(13, "medium"), bg=bg, fg=C("text"), anchor="w", bd=0)
@@ -1604,7 +1692,9 @@ class MonitorGUI:
         tk.Label(line1, text=f"  ·  {st_txt}", font=F(11.5), bg=bg, fg=st_fg, anchor="w").pack(side="left")
 
         line1.pack_forget()
-        line1.place(x=0, y=S(2), relwidth=1.0)
+        l1_h = max(line1.winfo_reqheight() or 0, F(13, "medium").metrics("linespace"))
+        l1_y = S(3)
+        line1.place(x=0, y=l1_y, relwidth=1.0, height=l1_h)
         if a["live_status"] == 1 and a["enabled"]:
             st_ts = a.get("last_start_ts") or a.get("session_first_seen") or 0
             time_part = f"已播 {now_dur(st_ts)}" if st_ts else "直播中"
@@ -1612,7 +1702,7 @@ class MonitorGUI:
         else:
             sub_txt = f"UID {uid} · 房间 {a['room_id']}   ·   {a.get('title') or '（暂无直播标题）'}"
         lbl_sub = tk.Label(mid, text=sub_txt, font=F(11.5), bg=bg, fg=C("text3"), anchor="w", bd=0)
-        lbl_sub.place(x=0, y=S(28), relwidth=1.0)
+        lbl_sub.place(x=0, y=l1_y + l1_h + S(4), relwidth=1.0)
         lbl_sub._full_sub = sub_txt
         def _fit_sub(e, full=sub_txt, lb=lbl_sub):
             fnt = F(11.5)
