@@ -624,6 +624,7 @@ class MonitorGUI:
 
     # ---- 顶栏拖动：仅首次越过阈值时交接到 Windows 原生模态移动循环，后续移动零 Python 回调 ----
     def _chrome_drag_start(self, e):
+        uk.Tooltip.set_suppressed(True)
         x, y, w, h = self._window_rect()
         self._drag_origin = (int(e.x_root), int(e.y_root), x, y, w, h)
         self._fallback_drag_active = False
@@ -699,6 +700,7 @@ class MonitorGUI:
             pass
 
     def _chrome_drag_end(self, _e=None):
+        uk.Tooltip.set_suppressed(False)
         self._drag_origin = None
         if getattr(self, "_fallback_drag_active", False):
             self._fallback_drag_active = False
@@ -735,6 +737,7 @@ class MonitorGUI:
         ctypes.windll.user32.ShowWindow(wintypes.HWND(self.hwnd), 6)  # SW_MINIMIZE
 
     def _toggle_maximize(self):
+        uk.Tooltip.hide_all()
         self._maximized = not self._maximized
         if self._maximized:
             self._restore_geom = (self.root.winfo_width(), self.root.winfo_height(),
@@ -886,6 +889,7 @@ class MonitorGUI:
             logger.debug("顶层窗口重绘开关异常 enabled=%s: %s", enabled, ex)
 
     def _resize_start(self, e, edge):
+        uk.Tooltip.set_suppressed(True)
         self._set_tables_resize_active(True)
         self._begin_interactive_pause("grip_resize")
         self._set_window_redraw(False)
@@ -978,6 +982,7 @@ class MonitorGUI:
         self._set_tables_resize_active(False)
         self._set_window_redraw(True, repaint=True)
         self._pause_reasons.discard("grip_resize")
+        uk.Tooltip.set_suppressed(False)
         self._schedule_post_interactive_sync()
 
     def _effective_dark(self, mode: str | None = None) -> bool:
@@ -1261,6 +1266,7 @@ class MonitorGUI:
     def _show_page(self, key: str, initial: bool = False):
         if key not in self.pages:
             return
+        uk.Tooltip.hide_all()
         self._current_page = key
         for k, f in self.pages.items():
             if k == key:
@@ -1455,6 +1461,7 @@ class MonitorGUI:
         self.post_ui(self._hide_impl)
 
     def _hide_impl(self):
+        uk.Tooltip.hide_all()
         self._visible = False
         self._pause_reasons.clear()
         self._drag_origin = None
@@ -1492,6 +1499,8 @@ class MonitorGUI:
         return bool(self._visible)
 
     def destroy(self):
+        uk.Tooltip.set_suppressed(False)
+        uk.Tooltip.hide_all()
         self._set_window_redraw(True)
         self._destroyed = True
         self._pause_reasons.clear()

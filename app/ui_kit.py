@@ -13,6 +13,7 @@ import math
 import queue
 import tkinter as tk
 import tkinter.font as tkfont
+import weakref
 
 from functools import lru_cache
 from PIL import Image, ImageDraw, ImageTk
@@ -326,15 +327,37 @@ def _recycle_track(widget):
 
 
 class Tooltip:
+    # 进程内全部提示浮层注册表（弱引用，随控件销毁自动回收）
+    _ALL = weakref.WeakSet()
+    _SUPPRESSED = False
+
     def __init__(self, widget, text: str, delay: int = 420):
         self.w = widget
         self.text = text
         self.delay = delay
         self._job = None
         self.tip = None
+        widget._tooltip_obj = self
+        Tooltip._ALL.add(self)
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
+
+    @classmethod
+    def hide_all(cls):
+        """立即隐藏所有已弹出的提示浮层（窗口缩放/移动/隐藏/切页前调用）。"""
+        for tip in tuple(cls._ALL):
+            try:
+                tip._hide()
+            except Exception:
+                pass
+
+    @classmethod
+    def set_suppressed(cls, flag: bool):
+        """交互期间抑制弹出并清掉已有浮层，防止提示条残留挡住界面元素。"""
+        cls._SUPPRESSED = bool(flag)
+        if cls._SUPPRESSED:
+            cls.hide_all()
 
     def set_text(self, text: str):
         self.text = text
@@ -354,7 +377,7 @@ class Tooltip:
 
     def _show(self):
         self._job = None
-        if self.tip is not None or not self.text:
+        if Tooltip._SUPPRESSED or self.tip is not None or not self.text:
             return
         try:
             if not self.w.winfo_ismapped():
@@ -362,7 +385,8 @@ class Tooltip:
             tip = tk.Toplevel(self.w)
             self.tip = tip
             tip.overrideredirect(True)
-            tip.attributes("-topmost", True)
+            # 归属主窗口层级：跟随主窗口 Z 序，绝不 -topmost 钉死在所有窗口之上
+            tip.transient(self.w)
             round_window_corners(tip, dark=True)
             outer = tk.Frame(tip, bg="#2A2B2E", bd=0)
             outer.pack(fill="both", expand=True, padx=1, pady=1)
