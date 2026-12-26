@@ -211,6 +211,15 @@ def short_ts(ts) -> str:
 WM_SYSCOMMAND = 0x0112
 SC_MOVE_HTCAPTION = 0xF012  # SC_MOVE | HTCAPTION：由 Windows DefWindowProc 进入原生模态移动循环（同 HTCAPTION 非客户区）
 SWP_MOVE_FLAGS = 0x0004 | 0x0010 | 0x0100  # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS
+# 缩放期仅冻结顶层窗口重绘：WM_SETREDRAW 会连带挂起该窗口及其全部子 HWND 的擦除/绘制与 Configure 派发，
+# 松手后用 RedrawWindow(ALLCHILDREN|UPDATENOW) 一次完整恢复。不覆盖 WndProc、不启用 WS_EX_COMPOSITED。
+WM_SETREDRAW = 0x000B
+RDW_INVALIDATE = 0x0001
+RDW_ERASE = 0x0004
+RDW_ALLCHILDREN = 0x0080
+RDW_UPDATENOW = 0x0100
+RDW_FRAME = 0x0400
+RECOVER_REDRAW_FLAGS = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
 
 
 def _ensure_win32_move_protos():
@@ -858,11 +867,49 @@ class MonitorGUI:
                 except Exception:
                     pass
 
+    def _set_window_redraw(self, enabled: bool, repaint: bool = True):
+        """仅对顶层窗口开关重绘（连带挂起/恢复全部子 HWND），绝不遍历子窗口或挂钩 WndProc。"""
+        if self._destroyed:
+            return
+        try:
+            u32 = ctypes.windll.user32
+            u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.SendMessageW.restype = ctypes.c_ssize_t
+            u32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+            u32.RedrawWindow.restype = wintypes.BOOL
+            hwnd = wintypes.HWND(self.hwnd)
+            u32.SendMessageW(hwnd, WM_SETREDRAW, 1 if enabled else 0, 0)
+            if enabled and repaint:
+                # 一次完整擦除+重绘整窗与所有子窗口，避免恢复后白块/残影
+                u32.RedrawWindow(hwnd, None, None, RECOVER_REDRAW_FLAGS)
+        except Exception as ex:
+            logger.debug("顶层窗口重绘开关异常 enabled=%s: %s", enabled, ex)
+
     def _resize_start(self, e, edge):
         self._set_tables_resize_active(True)
         self._begin_interactive_pause("grip_resize")
+        self._set_window_redraw(False)
         x, y, w, h = self._window_rect()
         self._resize_state = (edge, int(e.x_root), int(e.y_root), x, y, w, h)
+        self._resize_watch_deadline = time.monotonic() + 30.0
+        if getattr(self, "_resize_watch_job", None) is None:
+            self._resize_watch_job = self.root.after(80, self._watch_resize_end)
+
+    def _watch_resize_end(self):
+        """兜底：鼠标移出窄把手后松手时 <ButtonRelease-1> 可能丢失，只读检测左键抬起并结束缩放，避免重绘冻结残留。"""
+        self._resize_watch_job = None
+        if self._destroyed or getattr(self, "_resize_state", None) is None:
+            return
+        still_down = False
+        try:
+            u32 = ctypes.windll.user32
+            still_down = bool(u32.GetAsyncKeyState(0x01) & 0x8000)  # VK_LBUTTON
+        except Exception:
+            pass
+        if still_down and time.monotonic() < getattr(self, "_resize_watch_deadline", 0.0):
+            self._resize_watch_job = self.root.after(80, self._watch_resize_end)
+        else:
+            self._resize_end()
 
     def _resize_move(self, e):
         if not hasattr(self, "_resize_state") or self._maximized:
@@ -895,8 +942,9 @@ class MonitorGUI:
             u32 = ctypes.windll.user32
             u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                          ctypes.c_int, ctypes.c_int, wintypes.UINT]
-            # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS(0x0100)：不拷贝拉伸旧像素，彻底消除拖拽缩放撕裂
-            u32.SetWindowPos(wintypes.HWND(self.hwnd), None, x, y, w, h, 0x0004 | 0x0010 | 0x0100)
+            # SWP_NOZORDER | SWP_NOACTIVATE：缩放期间已用 WM_SETREDRAW 冻结重绘，
+            # 让系统拉伸旧窗口画面填充新区域（不再加 SWP_NOCOPYBITS，避免暴露空白条带）
+            u32.SetWindowPos(wintypes.HWND(self.hwnd), None, x, y, w, h, 0x0004 | 0x0010)
         except Exception:
             try:
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -904,18 +952,31 @@ class MonitorGUI:
                 pass
 
     def _resize_end(self, _e=None):
-        job = getattr(self, "_resize_job", None)
-        if job is not None:
-            try:
-                self.root.after_cancel(job)
-            except Exception:
-                pass
-            self._resize_job = None
-        self._flush_resize()
+        for attr in ("_resize_job", "_resize_watch_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        try:
+            self._flush_resize()
+        finally:
+            # 先只解除冻结、不立刻整窗重绘，等 Tk 几何同步到最终尺寸后再统一画一次，避免双重绘制
+            self._set_window_redraw(True, repaint=False)
         self._resize_state = None
-        self._set_tables_resize_active(False)
+        # WM_SETREDRAW 期间系统挂起了 WM_SIZE，恢复后必须把 Tk 内部几何同步到最终真实矩形，
+        # 否则控件仍按旧尺寸排版、右侧留白
         rx, ry, rw, rh = self._window_rect()
         self._restore_geom = (rw, rh, rx, ry)
+        try:
+            self.root.geometry(f"{rw}x{rh}+{rx}+{ry}")
+            self.root.update_idletasks()
+        except Exception as ex:
+            logger.debug("缩放结束同步最终几何异常: %s", ex)
+        self._set_tables_resize_active(False)
+        self._set_window_redraw(True, repaint=True)
         self._pause_reasons.discard("grip_resize")
         self._schedule_post_interactive_sync()
 
@@ -1431,10 +1492,12 @@ class MonitorGUI:
         return bool(self._visible)
 
     def destroy(self):
+        self._set_window_redraw(True)
         self._destroyed = True
         self._pause_reasons.clear()
         for jid in (self._refresh_job, self._ui_queue_job, getattr(self, "_move_watch_job", None),
-                    getattr(self, "_post_sync_job", None), getattr(self, "_drag_fallback_job", None)):
+                    getattr(self, "_post_sync_job", None), getattr(self, "_drag_fallback_job", None),
+                    getattr(self, "_resize_job", None), getattr(self, "_resize_watch_job", None)):
             if jid is not None:
                 try:
                     self.root.after_cancel(jid)
@@ -1445,6 +1508,8 @@ class MonitorGUI:
         self._post_sync_job = None
         self._drag_fallback_job = None
         self._move_watch_job = None
+        self._resize_job = None
+        self._resize_watch_job = None
         with self._ui_coalesce_lock:
             self._ui_coalesce_tags.clear()
         with self._avatar_pool_lock:
