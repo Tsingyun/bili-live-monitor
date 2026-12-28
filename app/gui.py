@@ -1499,6 +1499,8 @@ class MonitorGUI:
         return bool(self._visible)
 
     def destroy(self):
+        if self._destroyed:
+            return
         uk.Tooltip.set_suppressed(False)
         uk.Tooltip.hide_all()
         self._set_window_redraw(True)
@@ -1530,6 +1532,10 @@ class MonitorGUI:
                 pool.shutdown(wait=False, cancel_futures=True)
             except Exception:
                 pass
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
         try:
             self.root.destroy()
         except Exception:
@@ -1858,7 +1864,7 @@ class MonitorGUI:
         next_in = max(0, int((ov.get("next_check_ts") or 0) - time.time()))
         next_ts = ov.get("next_check_ts") or 0
         self.ov_fields["next_check"].configure(
-            text=f"{time.strftime('%H:%M:%S', time.localtime(next_ts)) if next_ts > time.time() else '即将检测'}（约 {next_in}s）")
+            text="恢复监控后继续" if self.cfg.get("paused", False) else f"{time.strftime('%H:%M:%S', time.localtime(next_ts)) if next_ts > time.time() else '即将检测'}（约 {next_in}s）")
         self.ov_fields["api_health"].configure(
             text=ov["api_health"],
             fg=C("text") if ov["api_health"] in ("正常", "已暂停检测") else C("amber"))
@@ -1961,7 +1967,7 @@ class MonitorGUI:
             from PIL import ImageFont
             pil_font = self._avatar_pil_font_cache.get(ss)
             if pil_font is None:
-                font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "SourceHanSansCN-Medium.otf")
+                font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "HarmonyOS_Sans_SC_Medium.ttf")
                 try:
                     pil_font = ImageFont.truetype(font_path, int(ss * 0.44))
                 except Exception:
@@ -2262,7 +2268,7 @@ class MonitorGUI:
             if row._sub_tip_txt != sub_txt:
                 uk.set_tooltip(lb, sub_txt)
                 row._sub_tip_txt = sub_txt
-            lb.after_idle(lb._refit_sub)
+            lb._refit_sub()
 
         self._update_anchor_avatar(row, a)
 
@@ -2362,7 +2368,7 @@ class MonitorGUI:
             {"key": "status", "title": "状态", "fixed": 92},
             {"key": "start", "title": "接口开播 / 检测时间", "flex": 1.5, "min": 180},
             {"key": "end", "title": "确认下播时间", "flex": 1.4, "min": 168},
-            {"key": "dur", "title": "直播时长 / 依据", "flex": 1.0, "min": 122},
+            {"key": "dur", "title": "时长", "flex": 1.0, "min": 122},
             {"key": "push", "title": "开播推送", "fixed": 88},
         ]
         self.hist_table = uk.DataTable(table_wrap, cols, self._render_history_row,
@@ -2452,14 +2458,25 @@ class MonitorGUI:
 
         uid = self._selected_hist_uid()
         date_s = self.hist_date_entry.get().strip() or None
-        rows = self.db.list_sessions(uid=uid, date_str=date_s)
+        try:
+            rows = self.db.session_pages(uid=uid, date_str=date_s)
+        except ValueError as exc:
+            self._last_history_sig = None
+            self.hist_table.set_empty_text("日期无效", str(exc))
+            self.hist_table.set_rows([], keep_page=False)
+            return
+        self.hist_table.set_empty_text("还没有直播历史记录", "程序运行期间监测到的开播场次会自动记录在这里")
         # 结构性签名不含在播心跳秒数与实时分钟时长：仅时长/心跳变化时走原位标签差分更新，不进入整表 set_rows
-        sig = (uid, date_s, tuple((r["session_key"], r["title"], r["end_detected_ts"], r["notified"],
+        ht = self.hist_table
+        start = ht.page * ht.page_size
+        visible = [rows[i] for i in range(start, min(start + ht.page_size, len(rows)))]
+        sig = (uid, date_s, len(rows), start, tuple((r["session_key"], r["title"], r["end_detected_ts"], r["notified"],
                                    r.get("api_start_ts"), r.get("duration_basis"),
-                                   r.get("duration_sec") if r["end_detected_ts"] is not None else 0) for r in rows),
+                                   r.get("duration_sec") if r["end_detected_ts"] is not None else 0) for r in visible),
                self._is_dark_eff)
         if not force and sig == self._last_history_sig:
-            self._update_live_history_labels(rows)
+            ht.rows = rows
+            self._update_live_history_labels(visible)
             return
         self._last_history_sig = sig
         self.hist_table.set_rows(rows, keep_page=True)
@@ -2467,7 +2484,6 @@ class MonitorGUI:
     def _update_live_history_labels(self, rows: list[dict]):
         """仅更新当前页可见的「直播中」行的时长与心跳文本，保留页码、选中行与全部控件实例。"""
         ht = self.hist_table
-        ht.rows = list(rows)
         by_key = {r["session_key"]: r for r in rows}
         for rf in getattr(ht, "_row_frames", []):
             r = by_key.get(rf._key)
@@ -2487,7 +2503,8 @@ class MonitorGUI:
                     lb_hb.configure(text=hb)
 
     def _open_hist_row(self, key):
-        for r in self.hist_table.rows:
+        for rf in self.hist_table._row_frames:
+            r = rf._row_data
             if (r.get("session_key") or "") == key:
                 self._open_live_room(r.get("room_id"), r.get("uid"))
                 return
@@ -2495,6 +2512,12 @@ class MonitorGUI:
     def _export_history_csv(self):
         uid = self._selected_hist_uid()
         date_s = self.hist_date_entry.get().strip() or None
+        if date_s:
+            try:
+                time.strptime(date_s, "%Y-%m-%d")
+            except ValueError:
+                self._info_modal("日期无效", "请输入有效日期，例如 2026-12-28")
+                return
         default_name = f"直播历史_{date_s or '全部'}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         path = filedialog.asksaveasfilename(
             parent=self.root, initialdir=self.paths["export_dir"], initialfile=default_name,
@@ -2612,6 +2635,9 @@ class MonitorGUI:
             self._push_last_sel = self.push_table.selected_key
             self._last_push_sig = sig
             self.push_table.set_rows(rows, keep_page=True)
+        counts = self.db.count_notification_status()
+        can_retry = counts.get("failed", 0) or counts.get("partial", 0)
+        self.push_resend_all_btn.set(state="normal" if can_retry else "disabled")
         has_sel = self.push_table.selected_key is not None
         self.push_resend_btn.set(state="normal" if has_sel else "disabled")
         self.push_detail_btn.set(state="normal" if has_sel else "disabled")
@@ -2636,11 +2662,7 @@ class MonitorGUI:
     def _resend_all_failed(self):
         ttl = float(self.cfg.get("push_ttl_minutes", 15)) * 60
         ma = int(self.cfg.get("push_max_attempts", 4))
-        cnt = 0
-        for r in self.db.list_notifications(only_failed=True, limit=500):
-            if r["status"] in ("failed", "partial"):
-                self.db.retry_notification(r["id"], ttl, ma)
-                cnt += 1
+        cnt = self.db.retry_failed(ttl, ma)
         self._last_push_sig = None
         self._refresh_pushes(True)
         self._info_modal("重新发送", f"已将 {cnt} 条失败/部分成功通知加入重发队列。")

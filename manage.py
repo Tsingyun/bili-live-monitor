@@ -180,7 +180,7 @@ def install(enable_autostart: bool = True):
         candidates = sorted(glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python3*\python.exe")))
         base_py = shutil.which("python") or (candidates[-1] if candidates else "python")
         subprocess.run([base_py, "-m", "venv", os.path.join(ROOT, ".venv")], check=True, creationflags=CREATE_NO_WINDOW)
-        subprocess.run([VENV_PYTHON, "-m", "pip", "install", "-r", os.path.join(ROOT, "requirements.txt"),
+    subprocess.run([VENV_PYTHON, "-m", "pip", "install", "-r", os.path.join(ROOT, "requirements.txt"),
                         "-i", "https://pypi.tuna.tsinghua.edu.cn/simple"], check=True, creationflags=CREATE_NO_WINDOW)
     shortcuts = create_shortcuts()
     print("快捷方式已创建：", *shortcuts, sep="\n  - ")

@@ -98,7 +98,7 @@ class AppRuntime:
 
     def start(self):
         from app.monitor import MonitorEngine, PushWorker
-        from app.gui import MonitorGUI
+        from app.qt_gui import MonitorGUI
         from app.tray import TrayController
         from app.ipc import IPCServer
 
@@ -285,7 +285,7 @@ def run_app(start_visible: bool, wait_mutex_sec: float = 0.0) -> int:
 
     try:
         rt.start()
-        # 主线程进入 Tk 事件循环（隐藏时同样运行以响应 IPC/唤醒/退出，但无任何周期 UI 刷新）
+        # 主线程进入 Qt 事件循环（隐藏时同样运行以响应 IPC/唤醒/退出，但无任何周期 UI 刷新）
         if rt.gui:
             rt.gui.mainloop()
     except Exception as e:

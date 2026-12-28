@@ -1387,12 +1387,16 @@ class DataTable(tk.Frame):
         self.empty_title.pack()
         self.empty_sub.pack(pady=(S(6), 0))
 
+        self.bind("<Destroy>", self._cancel_layout, add="+")
+
+    def _cancel_layout(self, event):
+        for job in (self._relayout_job, self._fit_job):
+            if job is not None:
+                self.after_cancel(job)
+
     def _schedule_relayout(self, _e=None):
         if self._relayout_job is not None:
-            try:
-                self.after_cancel(self._relayout_job)
-            except Exception:
-                pass
+            return
         self._relayout_job = self.after(16, self._run_relayout_job)
 
     def _run_relayout_job(self):
@@ -1566,7 +1570,7 @@ class DataTable(tk.Frame):
         try:
             if not keep_page:
                 self.page = 0
-            self.rows = list(rows)
+            self.rows = rows if hasattr(rows, "__getitem__") else list(rows)
             total_pages = max(1, math.ceil(len(self.rows) / self.page_size))
             self.page = max(0, min(self.page, total_pages - 1))
 
@@ -1619,7 +1623,7 @@ class DataTable(tk.Frame):
             self.next_btn.set(state="normal" if self.page < total_pages - 1 else "disabled")
             self.scroll._sync_thumb()
             if self._relayout_job is None:
-                self.after_idle(self._run_relayout_job)
+                self._relayout_job = self.after_idle(self._run_relayout_job)
         finally:
             self._in_set_rows = False
 

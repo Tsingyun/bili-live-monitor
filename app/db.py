@@ -92,6 +92,29 @@ def _row_to_dict(row):
     return dict(row) if row is not None else None
 
 
+class SessionPages:
+    """保留表格的全局行号，只按需读取最近访问的 64 行。"""
+    def __init__(self, db, uid, date_str):
+        self.db, self.uid, self.date_str = db, uid, date_str
+        sql, args = db.session_query(uid, date_str)
+        with db._lock_ctx():
+            self.total = db._conn.execute("SELECT COUNT(*) " + sql, args).fetchone()[0]
+        self.offset = -1
+        self.chunk = []
+
+    def __len__(self):
+        return self.total
+
+    def __getitem__(self, index):
+        if not 0 <= index < self.total:
+            raise IndexError(index)
+        offset = index // 64 * 64
+        if self.offset != offset:
+            self.chunk = self.db.list_sessions(self.uid, self.date_str, 64, offset)
+            self.offset = offset
+        return self.chunk[index - offset]
+
+
 class Database:
     def __init__(self, db_path: str):
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -352,6 +375,12 @@ class Database:
             )
             self._commit()
 
+    def fill_session_start(self, key, ts):
+        with self._lock_ctx():
+            self._conn.execute("UPDATE sessions SET api_start_ts=?, duration_basis='api' "
+                               "WHERE session_key=? AND end_detected_ts IS NULL", (ts, key))
+            self._commit()
+
     def touch_session(self, session_key: str, seen_ts: float, title: str | None = None, name: str | None = None):
         with self._lock_ctx():
             if title is not None and name is not None:
@@ -391,6 +420,8 @@ class Database:
         if not session_key:
             return
         with self._lock_ctx():
+            self._conn.execute("UPDATE anchors SET session_notified=1, session_notified_at=? "
+                               "WHERE session_key=? AND live_status=1", (time.time(), session_key))
             self._conn.execute("UPDATE sessions SET notified=1 WHERE session_key=?", (session_key,))
             self._commit()
 
@@ -412,8 +443,12 @@ class Database:
                 )
             self._commit()
 
-    def list_sessions(self, uid: int | None = None, date_str: str | None = None, limit: int = 2000) -> list[dict]:
-        sql = "SELECT * FROM sessions WHERE 1=1"
+    def session_pages(self, uid=None, date_str=None):
+        return SessionPages(self, uid, date_str)
+
+    @staticmethod
+    def session_query(uid, date_str):
+        sql = "FROM sessions WHERE 1=1"
         args = []
         if uid:
             sql += " AND uid=?"
@@ -426,23 +461,33 @@ class Database:
                 sql += " AND first_detected_ts >= ? AND first_detected_ts < ?"
                 args.extend([t0, t1])
             except ValueError:
-                pass
-        sql += " ORDER BY first_detected_ts DESC LIMIT ?"
-        args.append(limit)
+                raise ValueError("请输入有效日期，例如 2026-12-28") from None
+        return sql, args
+
+    def list_sessions(self, uid=None, date_str=None, limit=2000, offset=0):
+        sql, args = self.session_query(uid, date_str)
+        sql = "SELECT * " + sql + " ORDER BY first_detected_ts DESC, id DESC LIMIT ? OFFSET ?"
+        args.extend((limit, offset))
         with self._lock_ctx():
             return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
 
     def export_sessions_csv(self, dest_path: str, uid: int | None = None, date_str: str | None = None) -> int:
-        rows = self.list_sessions(uid=uid, date_str=date_str, limit=100000)
+        sql, args = self.session_query(uid, date_str)
+        sql = "SELECT * " + sql + " ORDER BY first_detected_ts DESC, id DESC"
+        count = 0
         headers = [
             "主播昵称", "UID", "直播间号", "直播标题", "状态",
             "接口实际开播时间", "程序首次检测开播时间", "程序确认下播时间",
             "最后检测到在播时间", "直播时长(秒)", "时长依据", "开播通知已发送",
         ]
-        with open(dest_path, "w", encoding="utf-8-sig", newline="") as f:
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as reader, open(dest_path, "w", encoding="utf-8-sig", newline="") as f:
+            reader.row_factory = sqlite3.Row
+            rows = reader.execute(sql, args)
             w = csv.writer(f)
             w.writerow(headers)
             for r in rows:
+                count += 1
                 w.writerow([
                     r["name"], r["uid"], r["room_id"], r["title"],
                     "直播中" if r["end_detected_ts"] is None else "已下播",
@@ -452,7 +497,7 @@ class Database:
                     "接口开播时间" if r["duration_basis"] == "api" else "程序检测时间",
                     "是" if r["notified"] else "否",
                 ])
-        return len(rows)
+        return count
 
     # ---------------- notifications ----------------
     def enqueue_notification(self, n: dict) -> tuple[bool, int | None]:
@@ -515,13 +560,28 @@ class Database:
             self._commit()
             return True
 
-    def list_notifications(self, only_failed: bool = False, limit: int = 500) -> list[dict]:
+    def retry_failed(self, ttl_sec, max_attempts):
+        now = time.time()
+        with self._lock_ctx():
+            cur = self._conn.execute(
+                """UPDATE notifications SET status='pending', next_retry_at=?, expires_at=?,
+                   attempts=0, max_attempts=?, last_error='', manual_resends=manual_resends+1
+                   WHERE status IN ('failed','partial')""", (now, now + ttl_sec, max_attempts))
+            self._commit()
+            return cur.rowcount
+
+    def notification_count(self, only_failed=False):
+        where = " WHERE status IN ('failed','partial','retrying')" if only_failed else ""
+        with self._lock_ctx():
+            return self._conn.execute("SELECT COUNT(*) FROM notifications" + where).fetchone()[0]
+
+    def list_notifications(self, only_failed: bool = False, limit: int = 500, offset: int = 0) -> list[dict]:
         sql = "SELECT * FROM notifications"
         if only_failed:
             sql += " WHERE status IN ('failed','partial','retrying')"
-        sql += " ORDER BY id DESC LIMIT ?"
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
         with self._lock_ctx():
-            return [dict(r) for r in self._conn.execute(sql, (limit,)).fetchall()]
+            return [dict(r) for r in self._conn.execute(sql, (limit, offset)).fetchall()]
 
     def get_notification(self, nid: int) -> dict | None:
         with self._lock_ctx():

@@ -123,7 +123,7 @@ class BiliClient:
                 self.last_status_code = status_code
 
     def _record_round(self, t0: float, mode: str):
-        ms = round((time.monotonic() - t0) * 1000.0, 2)
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with self._stats_lock:
             p = self._perf
             p["round_count"] += 1
@@ -147,17 +147,17 @@ class BiliClient:
             return d
 
     def _request_json(self, method: str, url: str, **kwargs) -> dict:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         sess = self._get_session()
         try:
             resp = sess.request(method, url, timeout=(5, self.timeout), **kwargs)
         except requests.exceptions.Timeout as e:
-            self._record_request_latency(int((time.monotonic() - t0) * 1000), -1)
+            self._record_request_latency(int((time.perf_counter() - t0) * 1000), -1)
             raise BiliApiError(f"请求超时: {type(e).__name__}") from e
         except requests.exceptions.RequestException as e:
-            self._record_request_latency(int((time.monotonic() - t0) * 1000), -1)
+            self._record_request_latency(int((time.perf_counter() - t0) * 1000), -1)
             raise BiliApiError(f"网络连接异常: {type(e).__name__}: {e}") from e
-        ms = int((time.monotonic() - t0) * 1000)
+        ms = int((time.perf_counter() - t0) * 1000)
         self._record_request_latency(ms, resp.status_code)
         if resp.status_code in (412, 429):
             raise BiliApiError(f"接口限流/风控 HTTP {resp.status_code}", status_code=resp.status_code, rate_limited=True)
@@ -330,7 +330,7 @@ class BiliClient:
         return results, failed
 
     def get_status_by_uids(self, uids: list[int], cached_profiles: dict | None = None) -> tuple[dict, dict]:
-        rt0 = time.monotonic()
+        rt0 = time.perf_counter()
         res, failed = self._get_status_by_uids_impl(uids, cached_profiles)
         mode = self.last_mode or "batch"
         self._record_round(rt0, "fallback" if mode == "fallback" else "batch")

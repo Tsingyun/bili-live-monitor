@@ -31,7 +31,7 @@ STATUS_TEXT = {-1: "未知", 0: "未开播", 1: "直播中", 2: "轮播中"}
 def make_session_key(uid: int, api_start: float, now: float) -> str:
     if api_start and api_start > 946684800:
         return f"{int(uid)}_{int(round(api_start))}"
-    return f"{int(uid)}_t{int(now // 300)}"
+    return f"{int(uid)}_t{int(now * 1000000)}"
 
 
 class MonitorEngine:
@@ -797,7 +797,14 @@ class MonitorEngine:
             prev_skey = anchor.get("session_key") or ""
             prev_streak = int(anchor.get("offline_streak") or 0)
             title = info.get("title") or old_title
-            eff_start = api_start or float(anchor.get("last_start_ts") or 0)
+            previous_start = float(anchor.get("last_start_ts") or 0)
+            # 同一场连续在播时，接口时间缺报或首次补齐都不应更换通知键。
+            continuous = prev_status == 1 and bool(prev_skey)
+            if continuous and (not api_start or not previous_start or api_start == previous_start):
+                skey = prev_skey
+                if api_start and not previous_start:
+                    self.db.fill_session_start(skey, api_start)
+            eff_start = api_start or (previous_start if continuous else 0)
 
             same_session = bool(prev_skey and prev_skey == skey)
             if same_session and prev_status == 1:
@@ -1034,7 +1041,7 @@ class MonitorEngine:
         uid = int(uid)
         key = (uid, face_url)
         with self._avatar_pool_lock:
-            if uid in self._avatar_inflight or key in self._avatar_recent_done:
+            if uid in self._avatar_inflight or time.time()-self._avatar_recent_done.get(key, 0) < 60:
                 self._avatar_stats["dedup_skipped"] += 1
                 return
             self._avatar_inflight.add(uid)
@@ -1191,9 +1198,6 @@ class PushWorker:
             logger.info("Bark 推送成功 [类型=%s, 第%d次尝试]: %s", n["type"], attempts, n["title"])
             self._p_inc("success_total")
             if n["type"] == "start" and n.get("session_key"):
-                a = self.db.get_anchor(int(n["uid"]))
-                if a and a.get("session_key") == n["session_key"]:
-                    self.db.update_anchor(int(n["uid"]), {"session_notified": 1, "session_notified_at": time.time()})
                 self.db.mark_session_notified(n["session_key"])
             return
 
@@ -1216,7 +1220,6 @@ class PushWorker:
             self._p_inc("partial_total")
             logger.warning("Bark 部分推送成功 [%s]: %s", n["title"], err_summary)
             if n["type"] == "start" and n.get("session_key"):
-                self.db.update_anchor(int(n["uid"]), {"session_notified": 1, "session_notified_at": time.time()})
                 self.db.mark_session_notified(n["session_key"])
             return
 

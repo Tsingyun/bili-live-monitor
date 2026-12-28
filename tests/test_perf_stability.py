@@ -405,6 +405,7 @@ class HttpConcurrencyTests(unittest.TestCase):
         from helpers import MockBarkServer
         with tempfile.TemporaryDirectory() as tmp:
             mock = MockBarkServer()
+            db = None
             try:
                 cfg_dir = os.path.join(tmp, "c.json")
                 from app.config import ConfigManager
@@ -432,8 +433,9 @@ class HttpConcurrencyTests(unittest.TestCase):
                 self.assertFalse(pw._thread.is_alive())
                 time.sleep(0.2)
                 self.assertLessEqual(threading.active_count(), base_threads + 1)
-                db.close()
             finally:
+                if db is not None:
+                    db.close()
                 mock.stop()
 
 
@@ -446,6 +448,12 @@ class GuiReuseTests(unittest.TestCase):
         from app.gui import MonitorGUI
         cls.gui_mod = guimod
         cls._cls_tmp = tempfile.mkdtemp(prefix="blm_gui_ut_")
+
+    @classmethod
+    def tearDownClass(cls):
+        # Tk 对象必须在创建它的主线程回收，避免后续 HTTP 工作线程触发析构。
+        import gc
+        gc.collect()
 
     def _new_gui(self, n_anchors=60, live_count=30, fake_bili=None):
         from app.config import ConfigManager
