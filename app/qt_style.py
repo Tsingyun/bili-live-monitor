@@ -51,7 +51,7 @@ QPushButton#add {background:%(ink)s;color:%(inverse)s;border-color:%(ink)s;font-
 QPushButton#add:hover {background:%(muted)s;border-color:%(muted)s;}
 QPushButton:disabled,QPushButton#add:disabled {background:%(side)s;color:%(muted)s;border-color:%(line)s;}
 QPushButton[tab="true"] {border:none;border-radius:0;border-bottom:2px solid transparent;padding:0 5px;color:%(muted)s;}
-QPushButton[tab="true"]:checked {color:%(ink)s;border-bottom-color:%(ink)s;font-weight:600;}
+QPushButton[tab="true"]:checked {color:%(ink)s;font-weight:600;}
 QPushButton[tab="true"]:focus {background:%(hover)s;}
 QLineEdit,QSpinBox,QComboBox,QPlainTextEdit {border:1px solid %(edge)s;border-radius:6px;padding:0 10px;min-height:34px;}
 QLineEdit:focus,QSpinBox:focus,QComboBox:focus {border-color:%(ink)s;}
@@ -59,6 +59,8 @@ QComboBox::drop-down {border:none;width:26px;}
 QSpinBox::up-button,QSpinBox::down-button {width:24px;border:none;}
 QSpinBox::up-button:hover,QSpinBox::down-button:hover {background:%(hover)s;}
 QComboBox QAbstractItemView, QMenu {background:%(base)s;border:1px solid %(edge)s;padding:4px;}
+QFrame#anchorPopup QListView {border:none;padding:0;outline:none;}
+QFrame#anchorPopup QLineEdit {border:none;border-radius:0;border-bottom:1px solid %(line)s;}
 QComboBox QAbstractItemView::item {min-height:30px;}
 QMenu::item {padding:7px 22px;}
 QMenu::item:selected {background:%(active)s;}

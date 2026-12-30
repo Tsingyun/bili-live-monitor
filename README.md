@@ -8,11 +8,46 @@
 主播开播  ──►  电脑每 30 秒悄悄查一次 B 站公开接口  ──►  iPhone 收到 Bark 推送  ──►  点通知直达直播间
 ```
 
-### 桌面界面
+## 桌面界面
 
-五个工作区统一使用 PySide6。升级旧安装时，在项目目录执行 `.venv\Scripts\python.exe -m pip install -r requirements.txt`，然后从托盘重启程序。运行 `scripts\open_gui.bat` 打开正式界面。运行 `.venv\Scripts\pythonw.exe -m app.qt_demo` 可体验使用临时数据的离线预览。
+在「主播管理」里，每位主播都有独立的监控和通知开关。想保留直播记录又不想收到开播提醒时，只需关闭这一行的「通知」。窗口关闭后，监控会在系统托盘继续运行。
 
-通过 Ctrl+1 至 Ctrl+5 切换页面，Ctrl+B 折叠导航，F5 立即检测。主播管理中 Ctrl+F 搜索，Ctrl+N 添加，Enter 打开直播间，F2 修改备注，Alt+上下键排序。关闭主窗口后继续在托盘监控。外观支持黑白浅色、深色和跟随系统。
+![主播管理浅色界面，分列显示监控和通知开关](docs/screenshots/anchors.png)
+
+### 按主播查直播历史
+
+打开「直播历史」左上角的「全部主播」，输入昵称、备注或 UID 的一部分。重名时可以核对右侧的 UID。用 ↑ / ↓ 移动，按 Enter 确认，按 Esc 保留原来的筛选。勾号标记当前已选的主播。还可以按日期缩小范围，再导出 CSV。
+
+| 展开主播列表 | 输入关键词后 |
+| --- | --- |
+| ![昵称与 UID 分列，勾号标记当前主播](docs/screenshots/history.png) | ![输入北字后只显示匹配的主播](docs/screenshots/history-search.png) |
+
+<details>
+<summary>查看开关、分类标签与搜索框的交互动图</summary>
+
+开关可以在滑动途中再次切换。切换分类时，下划线跟随当前标签移动。输入搜索词后，右侧会出现清除按钮。关闭 Windows 动画效果后，这些控件会直接显示最终状态。
+
+![主播管理和程序设置的浅色与深色交互演示](docs/screenshots/interactions.gif)
+
+</details>
+
+<details>
+<summary>查看更多截图和桌面快捷键</summary>
+
+![监控概览与在播名单](docs/screenshots/overview.png)
+
+| 推送记录 · 深色 | 程序设置 · 深色 |
+| --- | --- |
+| ![查看每次推送的结果与重试次数](docs/screenshots/notifications.png) | ![调整检测间隔和通知选项](docs/screenshots/settings.png) |
+
+| 范围 | 快捷键 |
+| --- | --- |
+| 主窗口 | Ctrl+1 至 Ctrl+5 切换页面，Ctrl+B 折叠导航，F5 立即检测 |
+| 主播管理 | Ctrl+F 搜索，Ctrl+N 添加，Enter 打开直播间，F2 修改备注，Alt+↑ / ↓ 排序 |
+
+</details>
+
+截图和动图均使用临时示例数据。在项目目录运行 `.venv\Scripts\pythonw.exe -m app.qt_demo` 可离线体验。运行 `scripts\open_gui.bat` 打开正式界面。旧版升级到 PySide6 时，先运行 `.venv\Scripts\python.exe -m pip install -r requirements.txt`，再从托盘重启程序。
 
 ### 它适合谁
 
@@ -175,7 +210,7 @@ Bark 是一个免费的 iPhone 推送 App，本程序靠它把消息送到你手
 |---|---|
 | **监控概览** | 一眼看当前健康状态、监控人数、正在直播的主播、最近检测与推送情况 |
 | **主播管理** | 添加/编辑/删除主播，单独开关监控和通知，调整顺序，搜索筛选 |
-| **直播历史** | 记录每次开播、下播与时长，可导出 CSV |
+| **直播历史** | 按昵称、备注或 UID 选择主播，按日期查看场次、时长和推送状态，可导出 CSV |
 | **推送记录** | 查看每条通知成功/失败与原因；漏收了可以点「重发」 |
 | **程序设置** | 配 Bark 密钥、检测间隔、铃声/级别/分组、自启开关、深浅色主题、导入导出配置 |
 

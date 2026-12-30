@@ -2,10 +2,11 @@ import time
 from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QShortcut, QKeySequence
-from PySide6.QtWidgets import (QWidget, QComboBox, QLineEdit, QFileDialog, QDialog,
+from PySide6.QtWidgets import (QWidget, QLineEdit, QFileDialog, QDialog,
                                QPlainTextEdit, QMessageBox)
 from app.db import fmt_ts, fmt_dur
-from app.qt_style import Choice, Number
+from app.qt_style import Choice
+from app.qt_picker import AnchorPicker
 from app.qt_common import label, button, column, row, heading, rule, Grid
 
 RESULTS = dict(success="已送达", failed="失败", partial="部分成功", pending="待发送", retrying="重试中")
@@ -35,8 +36,7 @@ class Records(QWidget):
         else:
             self.export = button("导出 CSV", self.export_csv)
             heading(box, "直播历史", self.export)
-            self.filter = Choice()
-            self.filter.setFixedWidth(185)
+            self.filter = AnchorPicker()
             self.date = QLineEdit()
             self.date.setPlaceholderText("日期 YYYY-MM-DD")
             self.date.setFixedWidth(164)
@@ -77,17 +77,22 @@ class Records(QWidget):
             counts = self.db.count_notification_status()
             self.all.setEnabled(bool(counts["failed"] + counts["partial"]))
         else:
-            choices = [("全部主播", None)] + [(f"{a['custom_name'] or a['name']} ({a['uid']})", a["uid"])
+            choices = [("全部主播", None, "")] + [(a["custom_name"] or a["name"] or str(a["uid"]), a["uid"], a["name"])
                                              for a in self.db.list_anchors()]
             if choices != getattr(self, "choices", None):
                 self.choices = choices
                 old = self.filter.currentData()
+                self.filter.hidePopup()
                 self.filter.blockSignals(True)
                 self.filter.clear()
-                for title, uid in choices:
+                for i, (title, uid, original) in enumerate(choices):
                     self.filter.addItem(title, uid)
+                    if uid is not None:
+                        alias = f" · {original}" if original and original != title else ""
+                        self.filter.setItemData(i, f"{title}{alias} · UID {uid}", Qt.ToolTipRole)
                 self.filter.setCurrentIndex(max(0, self.filter.findData(old)))
                 self.filter.blockSignals(False)
+                self.filter.sync_tip()
             try:
                 rows = self.db.session_pages(self.filter.currentData(), self.date.text().strip())
                 self.export.setEnabled(bool(rows))

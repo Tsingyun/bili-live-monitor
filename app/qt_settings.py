@@ -6,6 +6,7 @@ from PySide6.QtGui import QPainter, QColor
 from PySide6.QtWidgets import (QWidget, QComboBox, QLineEdit, QSpinBox, QScrollArea, QStackedWidget,
                                QButtonGroup, QFileDialog, QMessageBox, QCheckBox)
 from app import autostart
+from app.qt_motion import TabLine, Tween, draw_switch
 from app.security import key_label
 from app.config import _RANGES
 from app.qt_style import Choice, Number
@@ -21,6 +22,8 @@ class Switch(QCheckBox):
         self.setFixedSize(48, 34)
         self.setAccessibleName(title)
         self.setCursor(Qt.PointingHandCursor)
+        self.motion = Tween(self, 160, lambda _: self.update())
+        self.toggled.connect(lambda on: self.motion.move(int(not on), int(on)))
 
     def hitButton(self, pos):
         return self.rect().contains(pos)
@@ -31,10 +34,7 @@ class Switch(QCheckBox):
         p.setPen(Qt.NoPen)
         if not self.isEnabled():
             p.setOpacity(.45)
-        p.setBrush(QColor(colors["ink" if self.isChecked() else "edge"]))
-        p.drawRoundedRect(6, 7, 36, 20, 10, 10)
-        p.setBrush(QColor(colors["inverse"]))
-        p.drawEllipse(24 if self.isChecked() else 8, 9, 16, 16)
+        draw_switch(p, 6, 7, self.motion.currentValue() or 0)
         if self.hasFocus() or self.underMouse():
             p.setPen(QColor(colors["muted"]))
             p.setBrush(Qt.NoBrush)
@@ -72,6 +72,7 @@ class Settings(QWidget):
             self.panes.append(column(body))
             self.stack.addWidget(sc)
         tabs.addStretch()
+        self.line = TabLine(self, self.group)
         self.group.idClicked.connect(self.select)
         rule(box)
         box.addWidget(self.stack)

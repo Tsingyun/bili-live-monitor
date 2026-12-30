@@ -11,6 +11,7 @@ from PySide6.QtGui import (QColor, QFont, QFontDatabase, QIcon, QPixmap, QPainte
 from PySide6.QtWidgets import (QApplication, QWidget, QTableView, QHeaderView, QStyledItemDelegate,
     QStyle, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QLineEdit, QButtonGroup,
     QMenu, QMessageBox, QInputDialog, QAbstractItemView)
+from app.qt_motion import TabLine, ClearButton, draw_switch, flip_cell
 from app.paths import ensure_dirs, INSTALL_DIR
 from app.db import Database
 from app.config import ConfigManager
@@ -159,11 +160,8 @@ class RowPainter(QStyledItemDelegate):
             p.drawText(r, Qt.AlignCenter, duration(a))
         elif col in (3, 4):
             on = a["enabled" if col == 3 else "notify_start"]
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(INK if on else colors["edge"]))
-            p.drawRoundedRect(c.x()-18, c.y()-10, 36, 20, 10, 10)
-            p.setBrush(QColor(colors["inverse"]))
-            p.drawEllipse(c.x()+(1 if on else -15), c.y()-8, 16, 16)
+            anim = self.table.motions.get((a["uid"], col))
+            draw_switch(p, c.x()-18, c.y()-10, anim.currentValue() if anim else float(on))
         else:
             p.setBrush(QColor(MUTED))
             p.setPen(Qt.NoPen)
@@ -236,7 +234,7 @@ class Window(QWidget):
         self.search = QLineEdit()
         self.search.setAccessibleName("搜索主播")
         self.search.setPlaceholderText("搜索昵称、标题或 UID")
-        self.search.setClearButtonEnabled(True)
+        self.clear_search = ClearButton(self.search)
         self.search.setFixedHeight(37)
         top.addWidget(self.search)
         self.add = QPushButton("＋  添加主播")
@@ -262,6 +260,7 @@ class Window(QWidget):
         tabs.addWidget(self.check)
         self.model = Anchors()
         t = self.table = Table()
+        t.motions = {}
         t.setModel(self.model)
         self.painter = RowPainter(t, paths["avatar_dir"])
         self.painter.loader = engine._schedule_avatar_cache if engine and not demo else None
@@ -304,6 +303,7 @@ class Window(QWidget):
             foot.addWidget(label)
             if label is self.count:
                 foot.addStretch()
+        self.line = TabLine(self, self.group)
         self.group.idClicked.connect(self.reload)
         self.search.textChanged.connect(self.reload)
         for key, command in [("Ctrl+F", self.search.setFocus), ("Ctrl+N", self.add_anchor),
@@ -370,6 +370,11 @@ class Window(QWidget):
         if [r["uid"] for r in old] != [r["uid"] for r in rows]:
             uid = (self.current() or {}).get("uid")
             pos = t.verticalScrollBar().value()
+            # A reset invalidates the animated cells. Paint the saved values immediately.
+            for motion in t.motions.values():
+                motion.stop()
+                motion.deleteLater()
+            t.motions.clear()
             self.model.beginResetModel()
             self.model.rows = rows
             self.model.endResetModel()
@@ -424,6 +429,7 @@ class Window(QWidget):
             if col in (3, 4):
                 field = "enabled" if col == 3 else "notify_start"
                 self.db.update_anchor(uid, {field: 1 - a[field]})
+                flip_cell(self.table, self.table.currentIndex(), (uid, col), 1-a[field])
         elif op in ("up", "down"):
             self.db.move_anchor(uid, -1 if op == "up" else 1)
         elif op == "edit":
